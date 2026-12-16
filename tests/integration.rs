@@ -1,0 +1,272 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use marquee_tmdb_relay::cache::{CachedEntry, unix_now};
+use marquee_tmdb_relay::config::Config;
+use marquee_tmdb_relay::routes::{AppState, build_router};
+
+fn test_config(upstream_url: String, db_dir: &TempDir) -> Config {
+    Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        upstream_base_url: upstream_url,
+        tmdb_api_token: SecretString::from(
+            "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ0ZXN0Iiwic3ViIjoidGVzdCJ9.signature_padding_for_v4_bearer",
+        ),
+        cache_db_path: db_dir.path().join("cache.db"),
+        l1_max_bytes: 8 * 1024 * 1024,
+        l2_max_bytes: 32 * 1024 * 1024,
+        upstream_rps: 100,
+        upstream_burst: 100,
+        ip_hit_rps: 100,
+        ip_hit_burst: 100,
+        ip_miss_rps: 50,
+        ip_miss_burst: 50,
+        upstream_timeout: Duration::from_secs(5),
+        trust_cf_header: true,
+        relay_auth_token: None,
+        metrics_token: None,
+        prune_interval: Duration::from_secs(60),
+        log_json: false,
+    }
+}
+
+async fn send_get(app: &axum::Router, uri: &str) -> (StatusCode, String, Value) {
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let cache_hdr = resp
+        .headers()
+        .get("x-marquee-cache")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, cache_hdr, body)
+}
+
+#[tokio::test]
+async fn caches_l1_and_persists_to_l2_across_restarts() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/movie/438631"))
+        .and(query_param("language", "en-US"))
+        .and(query_param(
+            "append_to_response",
+            "credits,external_ids,release_dates",
+        ))
+        .and(header(
+            "authorization",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ0ZXN0Iiwic3ViIjoidGVzdCJ9.signature_padding_for_v4_bearer",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 438631,
+            "title": "Dune"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = test_config(mock_server.uri(), &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    // 1. First request -> MISS (also strips client api_key & reorders append_to_response)
+    let (status, cache_hdr, body) = send_get(
+        &app,
+        "/3/movie/438631?api_key=client_junk&language=en-US&append_to_response=release_dates,credits,external_ids",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "MISS");
+    assert_eq!(body["title"], "Dune");
+
+    // 2. Second request with different query param order -> HIT-L1
+    let (status, cache_hdr, body) = send_get(
+        &app,
+        "/3/movie/438631?append_to_response=external_ids,credits,release_dates&language=en-US",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "HIT-L1");
+    assert_eq!(body["title"], "Dune");
+
+    // 3. New AppState on the same SQLite DB (cold L1) -> HIT-L2 (still 0 extra upstream calls!)
+    let state2 = AppState::from_config(&cfg).await.unwrap();
+    let app2 = build_router(state2);
+    let (status, cache_hdr, body) = send_get(
+        &app2,
+        "/3/movie/438631?language=en-US&append_to_response=credits,external_ids,release_dates",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "HIT-L2");
+    assert_eq!(body["title"], "Dune");
+}
+
+#[tokio::test]
+async fn coalesces_concurrent_misses_with_singleflight() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/tv/1396"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(120))
+                .set_body_json(json!({ "id": 1396, "name": "Breaking Bad" })),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = test_config(mock_server.uri(), &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            send_get(&app_clone, "/3/tv/1396?language=en-US").await
+        }));
+    }
+
+    let mut statuses = Vec::new();
+    for h in handles {
+        let (status, cache_hdr, body) = h.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["name"], "Breaking Bad");
+        statuses.push(cache_hdr);
+    }
+
+    assert!(statuses.iter().any(|s| s == "MISS"));
+    assert!(statuses.iter().any(|s| s == "COALESCED" || s == "HIT-L1"));
+}
+
+#[tokio::test]
+async fn negatively_caches_upstream_404_and_rejects_disallowed_routes() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/tv/1396/season/99"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "status_code": 34,
+            "status_message": "The resource you requested could not be found."
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = test_config(mock_server.uri(), &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    let (status, cache_hdr, _) = send_get(&app, "/3/tv/1396/season/99?language=en-US").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(cache_hdr, "MISS");
+
+    let (status, cache_hdr, _) = send_get(&app, "/3/tv/1396/season/99?language=en-US").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(cache_hdr, "HIT-L1");
+
+    // Non-allowlisted endpoint returns 404 without hitting upstream.
+    let (status, cache_hdr, _) = send_get(&app, "/3/account/1/lists").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(cache_hdr, "");
+}
+
+#[tokio::test]
+async fn serves_stale_while_revalidating_in_background() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "version": 2
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = test_config(mock_server.uri(), &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+
+    // Seed a stale (past fresh_until, before stale_until) entry directly in cache.
+    let now = unix_now();
+    let stale_entry = Arc::new(
+        CachedEntry::from_plain_json(200, br#"{"version":1}"#, now - 100, 10, 3600).unwrap(),
+    );
+    state
+        .cache
+        .put("/configuration".to_string(), stale_entry)
+        .await;
+
+    let app = build_router(state);
+
+    // First call immediately returns stale v1 and triggers background refresh.
+    let (status, cache_hdr, body) = send_get(&app, "/3/configuration").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "STALE");
+    assert_eq!(body["version"], 1);
+
+    // Give background task a moment to complete, then verify fresh v2 is served.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (status, cache_hdr, body) = send_get(&app, "/3/configuration").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "HIT-L1");
+    assert_eq!(body["version"], 2);
+}
+
+#[tokio::test]
+async fn enforces_private_relay_auth_token_when_configured() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let mut cfg = test_config(mock_server.uri(), &db_dir);
+    cfg.relay_auth_token = Some(SecretString::from("super-secret-relay-token"));
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    // Missing token -> 401
+    let (status, _, _) = send_get(&app, "/3/configuration").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Valid token -> 200
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/configuration")
+                .header("authorization", "Bearer super-secret-relay-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

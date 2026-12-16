@@ -1,0 +1,578 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use url::form_urlencoded;
+
+/// Caching TTL policy for a matched TMDB route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachePolicy {
+    /// Seconds the response is considered fresh in origin cache.
+    pub fresh_ttl_secs: u64,
+    /// Additional seconds after `fresh_ttl_secs` during which stale data can be served
+    /// while revalidating in the background (or if upstream fails).
+    pub swr_ttl_secs: u64,
+    /// `s-maxage` value emitted for Cloudflare edge CDN caching.
+    pub edge_s_maxage_secs: u64,
+    /// Browser/client `max-age` hint.
+    pub client_max_age_secs: u64,
+    /// Negative cache TTL for upstream 404 responses.
+    pub negative_404_ttl_secs: u64,
+}
+
+impl CachePolicy {
+    pub const CONFIGURATION: Self = Self {
+        fresh_ttl_secs: 24 * 3600,
+        swr_ttl_secs: 7 * 24 * 3600,
+        edge_s_maxage_secs: 24 * 3600,
+        client_max_age_secs: 3600,
+        negative_404_ttl_secs: 3600,
+    };
+
+    pub const DETAIL_24H: Self = Self {
+        fresh_ttl_secs: 24 * 3600,
+        swr_ttl_secs: 7 * 24 * 3600,
+        edge_s_maxage_secs: 6 * 3600,
+        client_max_age_secs: 300,
+        negative_404_ttl_secs: 6 * 3600,
+    };
+
+    pub const DETAIL_12H: Self = Self {
+        fresh_ttl_secs: 12 * 3600,
+        swr_ttl_secs: 7 * 24 * 3600,
+        edge_s_maxage_secs: 4 * 3600,
+        client_max_age_secs: 300,
+        negative_404_ttl_secs: 6 * 3600,
+    };
+
+    pub const SEARCH_DISCOVER_2H: Self = Self {
+        fresh_ttl_secs: 2 * 3600,
+        swr_ttl_secs: 24 * 3600,
+        edge_s_maxage_secs: 3600,
+        client_max_age_secs: 300,
+        negative_404_ttl_secs: 1800,
+    };
+
+    pub fn cache_control_header(&self, status_code: u16) -> String {
+        if status_code == 404 {
+            return format!(
+                "public, max-age=300, s-maxage={}",
+                self.negative_404_ttl_secs
+            );
+        }
+        format!(
+            "public, max-age={}, s-maxage={}, stale-while-revalidate={}",
+            self.client_max_age_secs, self.edge_s_maxage_secs, self.swr_ttl_secs
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalRequest {
+    /// Normalized path starting with `/` (without `/3` prefix), e.g. `/movie/438631`.
+    pub upstream_path: String,
+    /// Sorted, validated `(key, value)` query pairs to forward upstream.
+    pub query_pairs: Vec<(String, String)>,
+    /// Canonical cache key string, e.g. `/movie/438631?append_to_response=credits,external_ids&language=en-US`.
+    pub cache_key: String,
+    /// Cache TTL policy for this route.
+    pub policy: CachePolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowlistError {
+    NotFound(&'static str),
+    BadRequest(String),
+}
+
+const ALLOWED_APPEND_TOKENS: &[&str] = &[
+    "aggregate_credits",
+    "combined_credits",
+    "content_ratings",
+    "credits",
+    "external_ids",
+    "release_dates",
+];
+
+const ALLOWED_EXTERNAL_SOURCES: &[&str] = &["imdb_id", "tvdb_id"];
+
+const ALLOWED_SORT_BY: &[&str] = &[
+    "popularity.desc",
+    "popularity.asc",
+    "primary_release_date.desc",
+    "primary_release_date.asc",
+    "vote_average.desc",
+    "vote_count.desc",
+];
+
+/// Validates and canonicalizes a TMDB v3 path (without the leading `/3`) and raw query string.
+pub fn canonicalize_tmdb_request(
+    raw_path: &str,
+    raw_query: Option<&str>,
+) -> Result<CanonicalRequest, AllowlistError> {
+    let trimmed = raw_path.trim_matches('/');
+    let segments: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+
+    let (upstream_path, allowed_params, policy): (String, &[&str], CachePolicy) =
+        match segments.as_slice() {
+            ["configuration"] => ("/configuration".to_string(), &[], CachePolicy::CONFIGURATION),
+            ["movie", "upcoming"] => (
+                "/movie/upcoming".to_string(),
+                &["language", "region", "include_adult", "page"],
+                CachePolicy::SEARCH_DISCOVER_2H,
+            ),
+            ["movie", id] => {
+                let id = parse_positive_i32(id, "movie id")?;
+                (
+                    format!("/movie/{id}"),
+                    &["append_to_response", "language"],
+                    CachePolicy::DETAIL_24H,
+                )
+            }
+            ["movie", id, "recommendations"] => {
+                let id = parse_positive_i32(id, "movie id")?;
+                (
+                    format!("/movie/{id}/recommendations"),
+                    &["language", "page"],
+                    CachePolicy::DETAIL_24H,
+                )
+            }
+            ["tv", "episode_group", group_id] => {
+                validate_token_id(group_id, "episode group id")?;
+                (
+                    format!("/tv/episode_group/{group_id}"),
+                    &["language"],
+                    CachePolicy::DETAIL_24H,
+                )
+            }
+            ["tv", id] => {
+                let id = parse_positive_i32(id, "tv id")?;
+                (
+                    format!("/tv/{id}"),
+                    &["append_to_response", "language"],
+                    CachePolicy::DETAIL_12H,
+                )
+            }
+            ["tv", id, "season", season] => {
+                let id = parse_positive_i32(id, "tv id")?;
+                let season = parse_non_negative_i32(season, "season number")?;
+                (
+                    format!("/tv/{id}/season/{season}"),
+                    &["language"],
+                    CachePolicy::DETAIL_12H,
+                )
+            }
+            ["tv", id, "episode_groups"] => {
+                let id = parse_positive_i32(id, "tv id")?;
+                (
+                    format!("/tv/{id}/episode_groups"),
+                    &[],
+                    CachePolicy::DETAIL_24H,
+                )
+            }
+            ["tv", id, "recommendations"] => {
+                let id = parse_positive_i32(id, "tv id")?;
+                (
+                    format!("/tv/{id}/recommendations"),
+                    &["language", "page"],
+                    CachePolicy::DETAIL_24H,
+                )
+            }
+            ["collection", id] => {
+                let id = parse_positive_i32(id, "collection id")?;
+                (
+                    format!("/collection/{id}"),
+                    &["language"],
+                    CachePolicy::DETAIL_24H,
+                )
+            }
+            ["find", external_id] => {
+                validate_token_id(external_id, "external id")?;
+                (
+                    format!("/find/{external_id}"),
+                    &["external_source", "language"],
+                    CachePolicy::DETAIL_24H,
+                )
+            }
+            ["person", id] => {
+                let id = parse_positive_i32(id, "person id")?;
+                (
+                    format!("/person/{id}"),
+                    &["append_to_response", "language"],
+                    CachePolicy::DETAIL_24H,
+                )
+            }
+            ["search", kind @ ("movie" | "tv" | "multi" | "person")] => {
+                let params: &[&str] = match *kind {
+                    "movie" => &[
+                        "query",
+                        "language",
+                        "include_adult",
+                        "region",
+                        "primary_release_year",
+                        "page",
+                    ],
+                    "tv" => &[
+                        "query",
+                        "language",
+                        "include_adult",
+                        "first_air_date_year",
+                        "page",
+                    ],
+                    "multi" | "person" => &["query", "language", "include_adult", "page"],
+                    _ => unreachable!(),
+                };
+                (
+                    format!("/search/{kind}"),
+                    params,
+                    CachePolicy::SEARCH_DISCOVER_2H,
+                )
+            }
+            ["trending", media @ ("all" | "tv"), "week"] => (
+                format!("/trending/{media}/week"),
+                &["language", "region", "include_adult", "page"],
+                CachePolicy::SEARCH_DISCOVER_2H,
+            ),
+            ["discover", "movie"] => (
+                "/discover/movie".to_string(),
+                &[
+                    "language",
+                    "region",
+                    "include_adult",
+                    "page",
+                    "with_release_type",
+                    "release_date.lte",
+                    "release_date.gte",
+                    "sort_by",
+                    "vote_count.gte",
+                ],
+                CachePolicy::SEARCH_DISCOVER_2H,
+            ),
+            _ => return Err(AllowlistError::NotFound("Endpoint not allowed on this relay")),
+        };
+
+    // Parse and filter query parameters; BTreeMap guarantees deterministic key ordering.
+    let mut normalized = BTreeMap::<String, String>::new();
+    if let Some(qs) = raw_query {
+        for (k, v) in form_urlencoded::parse(qs.as_bytes()) {
+            let key = k.as_ref();
+            // Always ignore client api_key and any parameter outside the route's allowlist.
+            if key == "api_key" || !allowed_params.contains(&key) {
+                continue;
+            }
+            if let Some(clean_val) = normalize_param(key, v.as_ref())? {
+                normalized.insert(key.to_string(), clean_val);
+            }
+        }
+    }
+
+    // Require `query` on `/search/*` and `external_source` on `/find/*`.
+    if upstream_path.starts_with("/search/") && !normalized.contains_key("query") {
+        return Err(AllowlistError::BadRequest(
+            "Missing required 'query' parameter".to_string(),
+        ));
+    }
+    if upstream_path.starts_with("/find/") && !normalized.contains_key("external_source") {
+        return Err(AllowlistError::BadRequest(
+            "Missing required 'external_source' parameter".to_string(),
+        ));
+    }
+
+    let query_pairs: Vec<(String, String)> = normalized.into_iter().collect();
+    let cache_key = if query_pairs.is_empty() {
+        upstream_path.clone()
+    } else {
+        let mut ser = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &query_pairs {
+            ser.append_pair(k, v);
+        }
+        format!("{}?{}", upstream_path, ser.finish())
+    };
+
+    Ok(CanonicalRequest {
+        upstream_path,
+        query_pairs,
+        cache_key,
+        policy,
+    })
+}
+
+fn normalize_param(key: &str, raw: &str) -> Result<Option<String>, AllowlistError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(AllowlistError::BadRequest(format!(
+            "Invalid value for parameter '{key}'"
+        )));
+    }
+
+    match key {
+        "append_to_response" => {
+            let mut tokens = BTreeSet::new();
+            for part in trimmed.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if !ALLOWED_APPEND_TOKENS.contains(&p) {
+                    return Err(AllowlistError::BadRequest(format!(
+                        "Unsupported append_to_response token '{p}'"
+                    )));
+                }
+                tokens.insert(p);
+            }
+            if tokens.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(tokens.into_iter().collect::<Vec<_>>().join(",")))
+            }
+        }
+        "language" => {
+            if trimmed.len() > 16
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(AllowlistError::BadRequest(
+                    "Invalid 'language' parameter".to_string(),
+                ));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        "region" => {
+            if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(AllowlistError::BadRequest(
+                    "Invalid 'region' parameter".to_string(),
+                ));
+            }
+            Ok(Some(trimmed.to_ascii_uppercase()))
+        }
+        "include_adult" => match trimmed.to_ascii_lowercase().as_str() {
+            "true" => Ok(Some("true".to_string())),
+            "false" => Ok(Some("false".to_string())),
+            _ => Err(AllowlistError::BadRequest(
+                "Invalid 'include_adult' parameter".to_string(),
+            )),
+        },
+        "page" => {
+            let page: u32 = trimmed
+                .parse()
+                .map_err(|_| AllowlistError::BadRequest("Invalid 'page' parameter".to_string()))?;
+            if !(1..=100).contains(&page) {
+                return Err(AllowlistError::BadRequest(
+                    "'page' must be between 1 and 100".to_string(),
+                ));
+            }
+            Ok(Some(page.to_string()))
+        }
+        "primary_release_year" | "first_air_date_year" => {
+            let year: i32 = trimmed.parse().map_err(|_| {
+                AllowlistError::BadRequest(format!("Invalid '{key}' parameter"))
+            })?;
+            if !(1870..=2100).contains(&year) {
+                return Err(AllowlistError::BadRequest(format!(
+                    "'{key}' out of valid range"
+                )));
+            }
+            Ok(Some(year.to_string()))
+        }
+        "external_source" => {
+            if !ALLOWED_EXTERNAL_SOURCES.contains(&trimmed) {
+                return Err(AllowlistError::BadRequest(format!(
+                    "Unsupported external_source '{trimmed}'"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        "query" => {
+            // Collapse whitespace and lowercase so "Dune  " and "dune" share one cache entry.
+            let collapsed = trimmed
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if collapsed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(collapsed))
+            }
+        }
+        "with_release_type" => {
+            if trimmed.len() > 16
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '|' || c == ',')
+            {
+                return Err(AllowlistError::BadRequest(
+                    "Invalid 'with_release_type' parameter".to_string(),
+                ));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        "release_date.lte" | "release_date.gte" => {
+            if !is_iso_date(trimmed) {
+                return Err(AllowlistError::BadRequest(format!(
+                    "Invalid '{key}' date (expected YYYY-MM-DD)"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        "sort_by" => {
+            if !ALLOWED_SORT_BY.contains(&trimmed) {
+                return Err(AllowlistError::BadRequest(format!(
+                    "Unsupported sort_by '{trimmed}'"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        "vote_count.gte" => {
+            let v: u32 = trimmed.parse().map_err(|_| {
+                AllowlistError::BadRequest("Invalid 'vote_count.gte' parameter".to_string())
+            })?;
+            if v > 100_000 {
+                return Err(AllowlistError::BadRequest(
+                    "'vote_count.gte' out of range".to_string(),
+                ));
+            }
+            Ok(Some(v.to_string()))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_positive_i32(raw: &str, label: &str) -> Result<i32, AllowlistError> {
+    let v: i32 = raw
+        .parse()
+        .map_err(|_| AllowlistError::BadRequest(format!("Invalid {label}")))?;
+    if v <= 0 {
+        return Err(AllowlistError::BadRequest(format!(
+            "{label} must be positive"
+        )));
+    }
+    Ok(v)
+}
+
+fn parse_non_negative_i32(raw: &str, label: &str) -> Result<i32, AllowlistError> {
+    let v: i32 = raw
+        .parse()
+        .map_err(|_| AllowlistError::BadRequest(format!("Invalid {label}")))?;
+    if v < 0 {
+        return Err(AllowlistError::BadRequest(format!(
+            "{label} must be non-negative"
+        )));
+    }
+    Ok(v)
+}
+
+fn validate_token_id(raw: &str, label: &str) -> Result<(), AllowlistError> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(AllowlistError::BadRequest(format!("Invalid {label}")));
+    }
+    Ok(())
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_movie_details_and_strips_api_key() {
+        let req = canonicalize_tmdb_request(
+            "movie/438631",
+            Some("api_key=secret123&language=en-US&append_to_response=credits,external_ids,release_dates&foo=bar"),
+        )
+        .unwrap();
+
+        assert_eq!(req.upstream_path, "/movie/438631");
+        assert_eq!(
+            req.cache_key,
+            "/movie/438631?append_to_response=credits%2Cexternal_ids%2Crelease_dates&language=en-US"
+        );
+        assert_eq!(req.policy, CachePolicy::DETAIL_24H);
+    }
+
+    #[test]
+    fn canonicalizes_search_query_case_and_whitespace() {
+        let a = canonicalize_tmdb_request(
+            "search/movie",
+            Some("query=Dune%20%20Part%20Two&language=en-US&include_adult=false"),
+        )
+        .unwrap();
+        let b = canonicalize_tmdb_request(
+            "search/movie",
+            Some("include_adult=FALSE&language=en-US&query=dune+part+two"),
+        )
+        .unwrap();
+        assert_eq!(a.cache_key, b.cache_key);
+    }
+
+    #[test]
+    fn rejects_non_allowlisted_endpoints_and_append_tokens() {
+        assert!(matches!(
+            canonicalize_tmdb_request("account/123", None),
+            Err(AllowlistError::NotFound(_))
+        ));
+        assert!(matches!(
+            canonicalize_tmdb_request("movie/550/videos", None),
+            Err(AllowlistError::NotFound(_))
+        ));
+        assert!(matches!(
+            canonicalize_tmdb_request("movie/550", Some("append_to_response=account_states")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn allows_all_marquee_endpoints() {
+        let samples = [
+            ("configuration", None),
+            ("movie/550", Some("append_to_response=external_ids,release_dates,credits&language=en-US")),
+            ("tv/1396", Some("append_to_response=external_ids,content_ratings,aggregate_credits&language=en-US")),
+            ("tv/1396/season/0", Some("language=en-US")),
+            ("collection/10", Some("language=en-US")),
+            ("find/tt0137523", Some("external_source=imdb_id&language=en-US")),
+            ("tv/1396/episode_groups", None),
+            ("tv/episode_group/5e9f1234", Some("language=en-US")),
+            ("person/287", Some("append_to_response=combined_credits,external_ids&language=en-US")),
+            ("movie/550/recommendations", Some("language=en-US&page=1")),
+            ("tv/1396/recommendations", Some("language=en-US&page=1")),
+            ("search/movie", Some("query=Matrix&primary_release_year=1999&language=en-US")),
+            ("search/tv", Some("query=Breaking+Bad&first_air_date_year=2008")),
+            ("search/multi", Some("query=Dune")),
+            ("search/person", Some("query=Denis+Villeneuve")),
+            ("trending/all/week", Some("language=en-US&region=US&page=1")),
+            ("trending/tv/week", Some("language=en-US&page=1")),
+            ("movie/upcoming", Some("language=en-US&region=US&page=1")),
+            (
+                "discover/movie",
+                Some("with_release_type=4&release_date.lte=2026-12-15&release_date.gte=2026-09-16&sort_by=popularity.desc&vote_count.gte=20&language=en-US&region=US&include_adult=false&page=1"),
+            ),
+        ];
+
+        for (path, qs) in samples {
+            assert!(
+                canonicalize_tmdb_request(path, qs).is_ok(),
+                "Expected allowed endpoint: {path} ? {qs:?}"
+            );
+        }
+    }
+}

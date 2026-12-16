@@ -1,0 +1,50 @@
+[package]
+name = "marquee-tmdb-relay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "AGPL-3.0-or-later"
+description = "Caching, rate-limited TMDB v3 metadata proxy relay for Marquee"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bytes = "1"
+flate2 = "1"
+governor = "0.10"
+http = "1"
+moka = { version = "0.12", features = ["future"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "gzip",
+    "http2",
+    "query",
+] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = [
+    "trace",
+    "timeout",
+    "compression-gzip",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+url = "2.5"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+wiremock = "0.6"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

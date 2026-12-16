@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1.94-bookworm AS builder
+WORKDIR /app
+
+# Cache dependencies first
+COPY Cargo.toml Cargo.lock* ./
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
+
+# Build the real binary
+COPY src ./src
+RUN touch src/main.rs && cargo build --release
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 1000 --create-home --home-dir /data marquee
+
+WORKDIR /data
+COPY --from=builder /app/target/release/marquee-tmdb-relay /usr/local/bin/marquee-tmdb-relay
+
+USER marquee
+EXPOSE 8080
+
+ENV BIND_ADDR=0.0.0.0:8080 \
+    CACHE_DB_PATH=/data/cache.db
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/marquee-tmdb-relay"]
