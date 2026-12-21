@@ -16,6 +16,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use marquee_metadata_relay::cache::{CachedEntry, unix_now};
 use marquee_metadata_relay::config::Config;
 use marquee_metadata_relay::routes::{AppState, build_router};
+use marquee_metadata_relay::tvdb_invalidator::sync_tvdb_updates_once;
 
 fn test_config(upstream_url: String, tvdb_url: Option<String>, db_dir: &TempDir) -> Config {
     Config {
@@ -50,6 +51,7 @@ fn test_config(upstream_url: String, tvdb_url: Option<String>, db_dir: &TempDir)
         relay_auth_token: None,
         metrics_token: None,
         prune_interval: Duration::from_secs(60),
+        tvdb_sync_updates_interval: Duration::from_secs(0),
         log_json: false,
     }
 }
@@ -326,7 +328,7 @@ async fn serves_stale_while_revalidating_and_stale_if_error_on_upstream_outage()
     );
     state
         .cache
-        .put("/configuration".to_string(), stale_entry)
+        .put("/configuration".to_string(), stale_entry, true)
         .await;
 
     // 2. Seed a fully expired entry (past stale_until) to verify STALE-IF-ERROR fallback.
@@ -336,7 +338,7 @@ async fn serves_stale_while_revalidating_and_stale_if_error_on_upstream_outage()
     );
     state
         .cache
-        .put("/movie/550".to_string(), expired_entry)
+        .put("/movie/550".to_string(), expired_entry, true)
         .await;
 
     let app = build_router(state);
@@ -715,6 +717,129 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_updates_and_prometheus_me
 }
 
 #[tokio::test]
+async fn promotes_old_catalog_ttl_keeps_search_l1_only_and_syncs_tvdb_updates() {
+    let tmdb_mock = MockServer::start().await;
+    let tvdb_mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    // 1. Old catalog movie (1999) gets IMMUTABLE_7D edge/origin Cache-Control (s-maxage=86400 + stale-if-error).
+    Mock::given(method("GET"))
+        .and(path("/movie/550"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 550,
+            "title": "Fight Club",
+            "status": "Released",
+            "release_date": "1999-10-15"
+        })))
+        .expect(1)
+        .mount(&tmdb_mock)
+        .await;
+
+    // 2. Search stays L1-only (0 SQLite L2 rows).
+    Mock::given(method("GET"))
+        .and(path("/search/movie"))
+        .and(query_param("query", "fight club"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "page": 1,
+            "results": [{ "id": 550, "title": "Fight Club" }]
+        })))
+        .expect(1)
+        .mount(&tmdb_mock)
+        .await;
+
+    // 3. TVDB login + initial series fetch + /updates invalidation + refreshed series fetch.
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "token": "jwt-sync" }
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/series/81189/extended"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "id": 81189, "name": "Breaking Bad v1", "status": { "name": "Ended" } }
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/series/81189/extended"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "id": 81189, "name": "Breaking Bad v2", "status": { "name": "Ended" } }
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    let now = unix_now();
+    Mock::given(method("GET"))
+        .and(path("/updates"))
+        .and(query_param("type", "series"))
+        .and(query_param("page", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "recordId": 81189, "timeStamp": now - 120 }]
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    let cfg = test_config(tmdb_mock.uri(), Some(tvdb_mock.uri()), &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state.clone());
+
+    // Old movie gets IMMUTABLE_7D Cache-Control including stale-if-error=2592000.
+    let movie_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/3/movie/550").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(movie_resp.status(), StatusCode::OK);
+    assert_eq!(
+        movie_resp
+            .headers()
+            .get(http_header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=3600, s-maxage=86400, stale-while-revalidate=2592000, stale-if-error=2592000")
+    );
+    assert_eq!(state.cache.entry_count().await, 1);
+
+    // Search hits L1 on second request and never adds a row to SQLite L2.
+    let (st_s1, hdr_s1, _) = send_get(&app, "/3/search/movie?query=Fight+Club").await;
+    assert_eq!(st_s1, StatusCode::OK);
+    assert_eq!(hdr_s1, "MISS");
+    let (st_s2, hdr_s2, _) = send_get(&app, "/3/search/movie?query=fight+club").await;
+    assert_eq!(st_s2, StatusCode::OK);
+    assert_eq!(hdr_s2, "HIT-L1");
+    assert_eq!(state.cache.entry_count().await, 1);
+
+    // TVDB series fetched & cached (ended -> 7d TTL), then marked stale by /v4/updates sync.
+    let (st_tv1, hdr_tv1, body_tv1) = send_get(&app, "/v4/series/81189/extended").await;
+    assert_eq!(st_tv1, StatusCode::OK);
+    assert_eq!(hdr_tv1, "MISS");
+    assert_eq!(body_tv1["data"]["name"], "Breaking Bad v1");
+
+    let invalidated = sync_tvdb_updates_once(&state).await.unwrap();
+    assert_eq!(invalidated, 1);
+
+    // Next read serves STALE v1 immediately and refreshes v2 in background.
+    let (st_tv2, hdr_tv2, body_tv2) = send_get(&app, "/v4/series/81189/extended").await;
+    assert_eq!(st_tv2, StatusCode::OK);
+    assert_eq!(hdr_tv2, "STALE");
+    assert_eq!(body_tv2["data"]["name"], "Breaking Bad v1");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (st_tv3, hdr_tv3, body_tv3) = send_get(&app, "/v4/series/81189/extended").await;
+    assert_eq!(st_tv3, StatusCode::OK);
+    assert_eq!(hdr_tv3, "HIT-L1");
+    assert_eq!(body_tv3["data"]["name"], "Breaking Bad v2");
+}
+
+#[tokio::test]
 #[ignore = "Requires live TVDB_API_KEY env var and internet access"]
 async fn live_tvdb_relay_smoke() {
     let api_key = std::env::var("TVDB_API_KEY").expect("TVDB_API_KEY must be set");
@@ -752,6 +877,7 @@ async fn live_tvdb_relay_smoke() {
         relay_auth_token: None,
         metrics_token: None,
         prune_interval: Duration::from_secs(60),
+        tvdb_sync_updates_interval: Duration::from_secs(0),
         log_json: false,
     };
     let state = AppState::from_config(&cfg).await.unwrap();

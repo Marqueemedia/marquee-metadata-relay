@@ -90,6 +90,7 @@ pub struct Metrics {
     pub tvdb_logins_total: AtomicU64,
     pub tvdb_login_errors: AtomicU64,
     pub tvdb_401_refreshes: AtomicU64,
+    pub tvdb_updates_invalidated: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -107,6 +108,7 @@ impl Metrics {
             tvdb_logins_total: AtomicU64::new(0),
             tvdb_login_errors: AtomicU64::new(0),
             tvdb_401_refreshes: AtomicU64::new(0),
+            tvdb_updates_invalidated: AtomicU64::new(0),
         }
     }
 
@@ -161,6 +163,7 @@ impl Metrics {
             tvdb_logins_total: self.tvdb_logins_total.load(Ordering::Relaxed),
             tvdb_login_errors: self.tvdb_login_errors.load(Ordering::Relaxed),
             tvdb_401_refreshes: self.tvdb_401_refreshes.load(Ordering::Relaxed),
+            tvdb_updates_invalidated: self.tvdb_updates_invalidated.load(Ordering::Relaxed),
             providers: ProvidersMetricsSnapshot { tmdb, tvdb },
             l1_entries,
             l1_bytes,
@@ -227,6 +230,7 @@ pub struct MetricsSnapshot {
     pub tvdb_logins_total: u64,
     pub tvdb_login_errors: u64,
     pub tvdb_401_refreshes: u64,
+    pub tvdb_updates_invalidated: u64,
     pub providers: ProvidersMetricsSnapshot,
     pub l1_entries: u64,
     pub l1_bytes: u64,
@@ -303,6 +307,10 @@ impl MetricsSnapshot {
         let _ = writeln!(out, "marquee_relay_tvdb_auth_events_total{{event=\"login\"}} {}", self.tvdb_logins_total);
         let _ = writeln!(out, "marquee_relay_tvdb_auth_events_total{{event=\"login_error\"}} {}", self.tvdb_login_errors);
         let _ = writeln!(out, "marquee_relay_tvdb_auth_events_total{{event=\"refresh_401\"}} {}", self.tvdb_401_refreshes);
+
+        let _ = writeln!(out, "# HELP marquee_relay_tvdb_updates_invalidated_total Cached TVDB series entries marked stale from /v4/updates.");
+        let _ = writeln!(out, "# TYPE marquee_relay_tvdb_updates_invalidated_total counter");
+        let _ = writeln!(out, "marquee_relay_tvdb_updates_invalidated_total {}", self.tvdb_updates_invalidated);
 
         let _ = writeln!(out, "# HELP marquee_relay_cache_entries Number of cached entries per tier.");
         let _ = writeln!(out, "# TYPE marquee_relay_cache_entries gauge");

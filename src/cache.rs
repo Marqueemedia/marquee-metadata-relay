@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -12,12 +13,14 @@ use flate2::write::GzEncoder;
 use moka::future::Cache as MokaCache;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
-use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use crate::allowlist::CACHE_SCHEMA_VERSION;
 
 const LAST_HIT_TOUCH_INTERVAL_SECS: i64 = 3600;
+const MAX_PENDING_TOUCHES: usize = 10_000;
+/// Cap per-prune incremental vacuum to 2,000 pages (~8 MiB at 4 KiB pages) so large DBs never stall writers.
+const INCREMENTAL_VACUUM_PAGES: u32 = 2000;
 
 #[derive(Debug)]
 pub struct CachedEntry {
@@ -55,6 +58,10 @@ impl CachedEntry {
 
     pub fn last_hit_at(&self) -> i64 {
         self.last_hit_at.load(Ordering::Relaxed)
+    }
+
+    pub fn fresh_ttl_secs(&self) -> u64 {
+        self.fresh_until.saturating_sub(self.fetched_at).max(0) as u64
     }
 
     /// Weak ETag derived from fetch timestamp and compressed payload length.
@@ -115,16 +122,11 @@ pub struct CacheStore {
     l1: MokaCache<String, Arc<CachedEntry>>,
     db: SqlitePool,
     l2_max_bytes: u64,
-    tasks: TaskTracker,
+    pending_touches: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl CacheStore {
-    pub async fn open(
-        db_path: &Path,
-        l1_max_bytes: u64,
-        l2_max_bytes: u64,
-        tasks: TaskTracker,
-    ) -> Result<Self> {
+    pub async fn open(db_path: &Path, l1_max_bytes: u64, l2_max_bytes: u64) -> Result<Self> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -209,7 +211,9 @@ impl CacheStore {
             .execute(&db)
             .await?;
             if cleared > 0 {
-                let _ = sqlx::query("PRAGMA incremental_vacuum").execute(&db).await;
+                let _ = sqlx::query("PRAGMA incremental_vacuum(2000)")
+                    .execute(&db)
+                    .await;
                 info!(
                     previous_version = current_ver.as_deref().unwrap_or("none"),
                     new_version = CACHE_SCHEMA_VERSION,
@@ -230,15 +234,17 @@ impl CacheStore {
             l1,
             db,
             l2_max_bytes,
-            tasks,
+            pending_touches: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    pub async fn get(&self, key: &str, now: i64) -> Option<CacheHit> {
+    pub async fn get(&self, key: &str, now: i64, check_l2: bool) -> Option<CacheHit> {
         // 1. Check L1 RAM cache
         if let Some(entry) = self.l1.get(key).await {
             if entry.is_fresh(now) {
-                self.maybe_touch_last_hit(key, &entry, now);
+                if check_l2 {
+                    self.record_touch(key, &entry, now);
+                }
                 return Some(CacheHit {
                     entry,
                     tier: CacheTier::L1,
@@ -246,7 +252,9 @@ impl CacheStore {
                 });
             }
             if entry.is_usable_stale(now) {
-                self.maybe_touch_last_hit(key, &entry, now);
+                if check_l2 {
+                    self.record_touch(key, &entry, now);
+                }
                 return Some(CacheHit {
                     entry,
                     tier: CacheTier::L1,
@@ -257,6 +265,10 @@ impl CacheStore {
             self.l1.invalidate(key).await;
         }
 
+        if !check_l2 {
+            return None;
+        }
+
         // 2. Check L2 SQLite cache
         let entry = self.fetch_l2_row(key).await?;
         if now >= entry.stale_until {
@@ -265,7 +277,7 @@ impl CacheStore {
 
         let is_stale = !entry.is_fresh(now);
         self.l1.insert(key.to_string(), entry.clone()).await;
-        self.maybe_touch_last_hit(key, &entry, now);
+        self.record_touch(key, &entry, now);
 
         Some(CacheHit {
             entry,
@@ -323,27 +335,70 @@ impl CacheStore {
         }))
     }
 
-    /// Lazily updates `last_hit_at` in SQLite at most once per hour per key (including hot L1 hits)
-    /// so LRU eviction does not prematurely drop heavily accessed entries.
-    fn maybe_touch_last_hit(&self, key: &str, entry: &CachedEntry, now: i64) {
+    /// Records a dirty `last_hit_at` timestamp in memory (at most once per hour per key)
+    /// to be flushed in a single batched SQLite transaction.
+    fn record_touch(&self, key: &str, entry: &CachedEntry, now: i64) {
         if !entry.try_claim_touch(now) {
             return;
         }
-        let db = self.db.clone();
-        let key_owned = key.to_string();
-        self.tasks.spawn(async move {
-            let _ = sqlx::query(
-                "UPDATE cache_entries SET last_hit_at = ?1 WHERE cache_key = ?2",
-            )
-            .bind(now)
-            .bind(&key_owned)
-            .execute(&db)
-            .await;
-        });
+        let mut map = self
+            .pending_touches
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.len() < MAX_PENDING_TOUCHES || map.contains_key(key) {
+            map.insert(key.to_string(), now);
+        }
     }
 
-    pub async fn put(&self, key: String, entry: Arc<CachedEntry>) {
+    /// Flushes all buffered `last_hit_at` updates to SQLite in a single transaction.
+    pub async fn flush_pending_touches(&self) -> u64 {
+        let batch = {
+            let mut map = self
+                .pending_touches
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if map.is_empty() {
+                return 0;
+            }
+            std::mem::take(&mut *map)
+        };
+
+        let count = batch.len() as u64;
+        let Ok(mut tx) = self.db.begin().await else {
+            warn!("Failed to start SQLite transaction for batched last_hit_at flush");
+            return 0;
+        };
+
+        for (key, ts) in batch {
+            if let Err(e) = sqlx::query(
+                "UPDATE cache_entries SET last_hit_at = ?1 WHERE cache_key = ?2",
+            )
+            .bind(ts)
+            .bind(&key)
+            .execute(&mut *tx)
+            .await
+            {
+                warn!(error = %e, cache_key = %key, "Failed updating batched last_hit_at");
+                let _ = tx.rollback().await;
+                return 0;
+            }
+        }
+
+        if let Err(e) = tx.commit().await {
+            warn!(error = %e, "Failed committing batched last_hit_at transaction");
+            return 0;
+        }
+
+        debug!(flushed = count, "Flushed batched L2 last_hit_at touches");
+        count
+    }
+
+    pub async fn put(&self, key: String, entry: Arc<CachedEntry>, persist_l2: bool) {
         self.l1.insert(key.clone(), entry.clone()).await;
+
+        if !persist_l2 {
+            return;
+        }
 
         let res = sqlx::query(
             r#"
@@ -372,6 +427,57 @@ impl CacheStore {
         if let Err(e) = res {
             warn!(error = %e, cache_key = %key, "SQLite L2 cache write failed");
         }
+    }
+
+    /// Marks all cached keys in `[prefix, upper_bound)` stale (`fresh_until = 0`) in SQLite and
+    /// evicts them from L1 so the next request serves `STALE` immediately and refreshes in the background.
+    pub async fn mark_prefix_stale(&self, prefix: &str, upper_bound: &str) -> Result<u64> {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT cache_key FROM cache_entries WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0",
+        )
+        .bind(prefix)
+        .bind(upper_bound)
+        .fetch_all(&self.db)
+        .await?;
+
+        if keys.is_empty() {
+            return Ok(0);
+        }
+
+        sqlx::query(
+            "UPDATE cache_entries SET fresh_until = 0 WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0",
+        )
+        .bind(prefix)
+        .bind(upper_bound)
+        .execute(&self.db)
+        .await?;
+
+        for k in &keys {
+            self.l1.invalidate(k).await;
+        }
+        Ok(keys.len() as u64)
+    }
+
+    pub async fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let val = sqlx::query_scalar("SELECT v FROM cache_meta WHERE k = ?1")
+            .bind(key)
+            .fetch_optional(&self.db)
+            .await?;
+        Ok(val)
+    }
+
+    pub async fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO cache_meta (k, v) VALUES (?1, ?2)
+            ON CONFLICT(k) DO UPDATE SET v = excluded.v
+            "#,
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.db)
+        .await?;
+        Ok(())
     }
 
     pub async fn prune(&self, now: i64) -> Result<PruneStats> {
@@ -415,11 +521,10 @@ impl CacheStore {
             }
         }
 
-        // Reclaim all accumulated free pages once deletions finish.
+        // Reclaim free pages in bounded chunks (~8 MiB/pass) so large DBs never stall writers.
         if stats.expired_deleted > 0 || stats.lru_deleted > 0 {
-            let _ = sqlx::query("PRAGMA incremental_vacuum")
-                .execute(&self.db)
-                .await;
+            let pragma = format!("PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES})");
+            let _ = sqlx::query(&pragma).execute(&self.db).await;
         }
 
         let db_bytes = self.db_size_bytes().await?;
@@ -442,6 +547,7 @@ impl CacheStore {
     }
 
     pub async fn shutdown(&self) {
+        self.flush_pending_touches().await;
         if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.db)
             .await
@@ -506,14 +612,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn l1_hit_lazily_touches_sqlite_last_hit_at() {
+    async fn l1_hit_batches_and_flushes_sqlite_last_hit_at() {
         let dir = TempDir::new().unwrap();
-        let tasks = TaskTracker::new();
         let store = CacheStore::open(
             &dir.path().join("cache.db"),
             4 * 1024 * 1024,
             16 * 1024 * 1024,
-            tasks.clone(),
         )
         .await
         .unwrap();
@@ -522,15 +626,15 @@ mod tests {
         let entry = Arc::new(
             CachedEntry::from_plain_json(200, br#"{"ok":true}"#, base_ts, 86400, 86400).unwrap(),
         );
-        store.put("/configuration".to_string(), entry).await;
+        store.put("/configuration".to_string(), entry, true).await;
 
         let later_ts = base_ts + 4000;
-        let hit = store.get("/configuration", later_ts).await.unwrap();
+        let hit = store.get("/configuration", later_ts, true).await.unwrap();
         assert_eq!(hit.tier, CacheTier::L1);
         assert_eq!(hit.entry.last_hit_at(), later_ts);
 
-        tasks.close();
-        tasks.wait().await;
+        // Flush batched touches in one transaction.
+        assert_eq!(store.flush_pending_touches().await, 1);
 
         let stored_ts: i64 = sqlx::query_scalar(
             "SELECT last_hit_at FROM cache_entries WHERE cache_key = '/configuration'",
@@ -542,26 +646,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn l1_only_entries_never_write_to_sqlite() {
+        let dir = TempDir::new().unwrap();
+        let store = CacheStore::open(
+            &dir.path().join("cache.db"),
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+
+        let now = unix_now();
+        let entry = Arc::new(
+            CachedEntry::from_plain_json(200, br#"{"results":[]}"#, now, 7200, 86400).unwrap(),
+        );
+        store
+            .put("/search/movie?query=dune".to_string(), entry, false)
+            .await;
+
+        assert_eq!(store.entry_count().await, 0);
+        let hit = store
+            .get("/search/movie?query=dune", now + 10, false)
+            .await
+            .unwrap();
+        assert_eq!(hit.tier, CacheTier::L1);
+    }
+
+    #[tokio::test]
+    async fn mark_prefix_stale_marks_matching_series_stale_without_affecting_others() {
+        let dir = TempDir::new().unwrap();
+        let store = CacheStore::open(
+            &dir.path().join("cache.db"),
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+
+        let now = unix_now();
+        let e = || {
+            Arc::new(
+                CachedEntry::from_plain_json(200, br#"{"data":{}}"#, now, 86400, 86400).unwrap(),
+            )
+        };
+        store
+            .put("tvdb:/series/81189/extended".to_string(), e(), true)
+            .await;
+        store
+            .put("tvdb:/series/81189/episodes/default?page=0".to_string(), e(), true)
+            .await;
+        store
+            .put("tvdb:/series/811890/extended".to_string(), e(), true)
+            .await;
+
+        let n = store
+            .mark_prefix_stale("tvdb:/series/81189/", "tvdb:/series/811890")
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+
+        // Matched entries are now served as STALE (ready for background SWR).
+        let h1 = store
+            .get("tvdb:/series/81189/extended", now + 1, true)
+            .await
+            .unwrap();
+        assert!(h1.is_stale);
+
+        // Unrelated series starting with 811890 remains FRESH.
+        let h2 = store
+            .get("tvdb:/series/811890/extended", now + 1, true)
+            .await
+            .unwrap();
+        assert!(!h2.is_stale);
+    }
+
+    #[tokio::test]
     async fn schema_version_mismatch_clears_old_entries() {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("cache.db");
-        let store = CacheStore::open(&db_path, 4 * 1024 * 1024, 16 * 1024 * 1024, TaskTracker::new())
+        let store = CacheStore::open(&db_path, 4 * 1024 * 1024, 16 * 1024 * 1024)
             .await
             .unwrap();
         let entry = Arc::new(
             CachedEntry::from_plain_json(200, br#"{"ok":true}"#, unix_now(), 86400, 86400).unwrap(),
         );
-        store.put("/configuration".to_string(), entry).await;
+        store.put("/configuration".to_string(), entry, true).await;
         assert_eq!(store.entry_count().await, 1);
 
-        // Simulate older schema version on disk.
         sqlx::query("UPDATE cache_meta SET v = '1' WHERE k = 'schema_version'")
             .execute(&store.db)
             .await
             .unwrap();
         store.shutdown().await;
 
-        let store2 = CacheStore::open(&db_path, 4 * 1024 * 1024, 16 * 1024 * 1024, TaskTracker::new())
+        let store2 = CacheStore::open(&db_path, 4 * 1024 * 1024, 16 * 1024 * 1024)
             .await
             .unwrap();
         assert_eq!(store2.entry_count().await, 0);

@@ -5,5 +5,6 @@ pub mod limiter;
 pub mod metrics;
 pub mod routes;
 pub mod singleflight;
+pub mod tvdb_invalidator;
 pub mod tvdb_upstream;
 pub mod upstream;

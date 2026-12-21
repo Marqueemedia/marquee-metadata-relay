@@ -21,6 +21,8 @@ pub struct CachePolicy {
     pub client_max_age_secs: u64,
     /// Negative cache TTL for upstream 404 responses.
     pub negative_404_ttl_secs: u64,
+    /// Whether entries under this policy should persist in SQLite L2 (false = L1 RAM only).
+    pub persist_l2: bool,
 }
 
 impl CachePolicy {
@@ -30,6 +32,17 @@ impl CachePolicy {
         edge_s_maxage_secs: 24 * 3600,
         client_max_age_secs: 3600,
         negative_404_ttl_secs: 3600,
+        persist_l2: true,
+    };
+
+    /// Extended policy for older catalog movies (> 1 year old) and ended/canceled TV series.
+    pub const IMMUTABLE_7D: Self = Self {
+        fresh_ttl_secs: 7 * 24 * 3600,
+        swr_ttl_secs: 30 * 24 * 3600,
+        edge_s_maxage_secs: 24 * 3600,
+        client_max_age_secs: 3600,
+        negative_404_ttl_secs: 6 * 3600,
+        persist_l2: true,
     };
 
     pub const DETAIL_24H: Self = Self {
@@ -38,6 +51,7 @@ impl CachePolicy {
         edge_s_maxage_secs: 6 * 3600,
         client_max_age_secs: 300,
         negative_404_ttl_secs: 6 * 3600,
+        persist_l2: true,
     };
 
     pub const DETAIL_12H: Self = Self {
@@ -46,14 +60,26 @@ impl CachePolicy {
         edge_s_maxage_secs: 4 * 3600,
         client_max_age_secs: 300,
         negative_404_ttl_secs: 6 * 3600,
+        persist_l2: true,
     };
 
-    pub const SEARCH_DISCOVER_2H: Self = Self {
+    pub const DISCOVER_2H: Self = Self {
         fresh_ttl_secs: 2 * 3600,
         swr_ttl_secs: 24 * 3600,
         edge_s_maxage_secs: 3600,
         client_max_age_secs: 300,
         negative_404_ttl_secs: 1800,
+        persist_l2: true,
+    };
+
+    /// Search responses stay in L1 RAM only so one-off queries/typos never churn SQLite L2.
+    pub const SEARCH_L1_2H: Self = Self {
+        fresh_ttl_secs: 2 * 3600,
+        swr_ttl_secs: 24 * 3600,
+        edge_s_maxage_secs: 3600,
+        client_max_age_secs: 300,
+        negative_404_ttl_secs: 1800,
+        persist_l2: false,
     };
 
     pub const UPDATES_15M: Self = Self {
@@ -62,6 +88,7 @@ impl CachePolicy {
         edge_s_maxage_secs: 600,
         client_max_age_secs: 300,
         negative_404_ttl_secs: 300,
+        persist_l2: true,
     };
 
     pub fn cache_control_header(
@@ -87,8 +114,8 @@ impl CachePolicy {
             );
         }
         format!(
-            "public, max-age={}, s-maxage={}, stale-while-revalidate={}",
-            self.client_max_age_secs, self.edge_s_maxage_secs, self.swr_ttl_secs
+            "public, max-age={}, s-maxage={}, stale-while-revalidate={}, stale-if-error={}",
+            self.client_max_age_secs, self.edge_s_maxage_secs, self.swr_ttl_secs, self.swr_ttl_secs
         )
     }
 }
@@ -185,7 +212,7 @@ pub fn canonicalize_tmdb_request(
             "/movie/upcoming".to_string(),
             &["language", "region", "page"],
             &[],
-            CachePolicy::SEARCH_DISCOVER_2H,
+            CachePolicy::DISCOVER_2H,
         ),
         ["movie", id] => {
             let id = parse_positive_i32(id, "movie id")?;
@@ -302,14 +329,14 @@ pub fn canonicalize_tmdb_request(
                 format!("/search/{kind}"),
                 params,
                 &[],
-                CachePolicy::SEARCH_DISCOVER_2H,
+                CachePolicy::SEARCH_L1_2H,
             )
         }
         ["trending", media @ ("all" | "tv"), "week"] => (
             format!("/trending/{media}/week"),
             &["language", "page"],
             &[],
-            CachePolicy::SEARCH_DISCOVER_2H,
+            CachePolicy::DISCOVER_2H,
         ),
         ["discover", "movie"] => (
             "/discover/movie".to_string(),
@@ -325,7 +352,7 @@ pub fn canonicalize_tmdb_request(
                 "vote_count.gte",
             ],
             &[],
-            CachePolicy::SEARCH_DISCOVER_2H,
+            CachePolicy::DISCOVER_2H,
         ),
         _ => return Err(AllowlistError::NotFound("Endpoint not allowed on this relay")),
     };
@@ -443,7 +470,7 @@ pub fn canonicalize_tvdb_request_at(
                     "offset",
                     "primaryLanguage",
                 ],
-                CachePolicy::SEARCH_DISCOVER_2H,
+                CachePolicy::SEARCH_L1_2H,
             ),
             ["search", "remoteid", remote_id] => {
                 validate_token_id(remote_id, "remote id")?;

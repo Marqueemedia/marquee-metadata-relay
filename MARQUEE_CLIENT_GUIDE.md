@@ -118,6 +118,8 @@ Only read-only `GET` requests matching the routes below are allowed (all others 
   - **Cache hits:** `60 RPS` (burst `120`)
   - **Cache misses:** `8 RPS` (burst `20`)
 - **Bulk library scan pacing:** During initial imports of large/obscure libraries (high miss rate), cap client concurrency to **4–6 in-flight metadata requests** and bundle sub-resources via `append_to_response` instead of making separate calls.
+- **Search-as-you-type debouncing:** Debounce `/3/search/*` and `/v4/search` requests by **300–500ms** with a **2–3 character minimum** (and note that Cloudflare edge rate-limits search at `20 req / 10s` per IP).
+- **User-Agent:** Always send `User-Agent: Marquee/<semver>` on `/3/*` and `/v4/*` (Cloudflare WAF enforces the `Marquee/` prefix on metadata routes).
 - **Error & retry handling:**
   - **`429 Too Many Requests` / `503 Service Unavailable`:** Always check the `Retry-After` header and retry with exponential backoff + random jitter.
   - **`404 Not Found`:** Upstream `404`s are negatively cached (`30m–6h`); do not aggressively retry `404` responses in a tight loop.

@@ -18,7 +18,8 @@ use tracing::{debug, warn};
 use url::form_urlencoded;
 
 use crate::allowlist::{
-    AllowlistError, CanonicalRequest, canonicalize_tmdb_request, canonicalize_tvdb_request,
+    AllowlistError, CachePolicy, CanonicalRequest, canonicalize_tmdb_request,
+    canonicalize_tvdb_request,
 };
 use crate::cache::{CacheStore, CacheTier, CachedEntry, unix_now};
 use crate::config::Config;
@@ -86,7 +87,6 @@ impl AppState {
             &cfg.cache_db_path,
             cfg.l1_max_bytes,
             cfg.l2_max_bytes,
-            tasks.clone(),
         )
         .await?;
         let tmdb_upstream = match &cfg.tmdb_api_token {
@@ -391,7 +391,11 @@ async fn proxy_provider(
 
     let now = unix_now();
 
-    if let Some(hit) = state.cache.get(&canonical.cache_key, now).await {
+    if let Some(hit) = state
+        .cache
+        .get(&canonical.cache_key, now, canonical.policy.persist_l2)
+        .await
+    {
         if !hit.is_stale {
             let label = match hit.tier {
                 CacheTier::L1 => {
@@ -467,7 +471,9 @@ async fn proxy_provider(
         }
         Err(fetch_err) => {
             // Stale-if-error: if an older 200 OK copy is still in SQLite, serve it instead of 502/503.
-            if let Some(fallback) = state.cache.get_stale_fallback(&canonical.cache_key).await {
+            if canonical.policy.persist_l2
+                && let Some(fallback) = state.cache.get_stale_fallback(&canonical.cache_key).await
+            {
                 Metrics::inc(&pm.hits_stale_if_error);
                 warn!(
                     provider = provider.label(),
@@ -591,12 +597,23 @@ async fn fetch_and_store(
     };
 
     let now = unix_now();
+    let effective_policy = if upstream_resp.status_code == 200 {
+        select_effective_policy(
+            provider,
+            &canonical.upstream_path,
+            canonical.policy,
+            &upstream_resp.body,
+            now,
+        )
+    } else {
+        canonical.policy
+    };
     let (fresh_ttl, swr_ttl) = if upstream_resp.status_code == 404 {
-        (canonical.policy.negative_404_ttl_secs, 0)
+        (effective_policy.negative_404_ttl_secs, 0)
     } else {
         (
-            canonical.policy.fresh_ttl_secs,
-            canonical.policy.swr_ttl_secs,
+            effective_policy.fresh_ttl_secs,
+            effective_policy.swr_ttl_secs,
         )
     };
 
@@ -611,7 +628,14 @@ async fn fetch_and_store(
         .map_err(|e| FetchError::Upstream(e.to_string()))?,
     );
 
-    state.cache.put(canonical.cache_key.clone(), entry.clone()).await;
+    state
+        .cache
+        .put(
+            canonical.cache_key.clone(),
+            entry.clone(),
+            effective_policy.persist_l2,
+        )
+        .await;
     Ok(entry)
 }
 
@@ -626,7 +650,14 @@ fn build_cached_response(
     req_headers: &HeaderMap,
     pm: &ProviderMetrics,
 ) -> Response<Body> {
-    let cache_control = canonical.policy.cache_control_header(
+    let response_policy = if entry.status_code == 200
+        && entry.fresh_ttl_secs() >= CachePolicy::IMMUTABLE_7D.fresh_ttl_secs
+    {
+        CachePolicy::IMMUTABLE_7D
+    } else {
+        canonical.policy
+    };
+    let cache_control = response_policy.cache_control_header(
         entry.status_code,
         is_stale,
         is_stale_if_error,
@@ -805,6 +836,138 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[derive(serde::Deserialize)]
+struct TmdbMovieMeta {
+    release_date: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TmdbTvMeta {
+    status: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TvdbStatusObj {
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TvdbSeriesExtendedData {
+    status: Option<TvdbStatusObj>,
+}
+
+#[derive(serde::Deserialize)]
+struct TvdbSeriesExtendedMeta {
+    data: Option<TvdbSeriesExtendedData>,
+}
+
+#[derive(serde::Deserialize)]
+struct TvdbEpisodesInnerData {
+    series: Option<TvdbSeriesExtendedData>,
+}
+
+#[derive(serde::Deserialize)]
+struct TvdbEpisodesMeta {
+    data: Option<TvdbEpisodesInnerData>,
+}
+
+/// Promotes older catalog movies (> 1 year since release) and ended/canceled TV shows to
+/// `CachePolicy::IMMUTABLE_7D` (7d origin fresh / 30d SWR / 24h edge) to cut upstream refreshes.
+fn select_effective_policy(
+    provider: ProviderKind,
+    upstream_path: &str,
+    base: CachePolicy,
+    body: &[u8],
+    now_unix: i64,
+) -> CachePolicy {
+    match provider {
+        ProviderKind::Tmdb => {
+            if upstream_path.starts_with("/movie/")
+                && upstream_path != "/movie/upcoming"
+                && !upstream_path.ends_with("/recommendations")
+                && let Ok(meta) = serde_json::from_slice::<TmdbMovieMeta>(body)
+            {
+                let in_progress = meta.status.as_deref().is_some_and(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "planned" | "in production" | "post production" | "rumored"
+                    )
+                });
+                if !in_progress
+                    && let Some(ref rd) = meta.release_date
+                    && let Some(rel_ts) = parse_iso_date_unix(rd)
+                    && now_unix.saturating_sub(rel_ts) >= 365 * 24 * 3600
+                {
+                    return CachePolicy::IMMUTABLE_7D;
+                }
+            } else if upstream_path.starts_with("/tv/")
+                && upstream_path.matches('/').count() == 2
+                && let Ok(meta) = serde_json::from_slice::<TmdbTvMeta>(body)
+                && meta.status.as_deref().is_some_and(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "ended" | "canceled" | "cancelled"
+                    )
+                })
+            {
+                return CachePolicy::IMMUTABLE_7D;
+            }
+        }
+        ProviderKind::Tvdb => {
+            if upstream_path.starts_with("/series/") && upstream_path.ends_with("/extended") {
+                if let Ok(meta) = serde_json::from_slice::<TvdbSeriesExtendedMeta>(body)
+                    && meta
+                        .data
+                        .and_then(|d| d.status)
+                        .and_then(|s| s.name)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("ended"))
+                {
+                    return CachePolicy::IMMUTABLE_7D;
+                }
+            } else if upstream_path.starts_with("/series/")
+                && upstream_path.contains("/episodes/")
+                && let Ok(meta) = serde_json::from_slice::<TvdbEpisodesMeta>(body)
+                && meta
+                    .data
+                    .and_then(|d| d.series)
+                    .and_then(|s| s.status)
+                    .and_then(|s| s.name)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ended"))
+            {
+                return CachePolicy::IMMUTABLE_7D;
+            }
+        }
+    }
+    base
+}
+
+fn parse_iso_date_unix(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400)
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,5 +1008,88 @@ mod tests {
             HeaderValue::from_static("W/\"1-2\", W/\"1700000000-42\""),
         );
         assert!(if_none_match_matches(&h, "W/\"1700000000-42\""));
+    }
+
+    #[test]
+    fn promotes_old_movies_and_ended_shows_to_immutable_7d_policy() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 1, 1), 10_957);
+
+        let now = parse_iso_date_unix("2026-12-21").unwrap();
+
+        // Movie from 1999 -> IMMUTABLE_7D
+        let old_movie = br#"{"id":550,"status":"Released","release_date":"1999-10-15"}"#;
+        assert_eq!(
+            select_effective_policy(
+                ProviderKind::Tmdb,
+                "/movie/550",
+                CachePolicy::DETAIL_24H,
+                old_movie,
+                now
+            ),
+            CachePolicy::IMMUTABLE_7D
+        );
+
+        // Movie from last month -> stays DETAIL_24H
+        let new_movie = br#"{"id":999,"status":"Released","release_date":"2026-11-20"}"#;
+        assert_eq!(
+            select_effective_policy(
+                ProviderKind::Tmdb,
+                "/movie/999",
+                CachePolicy::DETAIL_24H,
+                new_movie,
+                now
+            ),
+            CachePolicy::DETAIL_24H
+        );
+
+        // Ended TMDB TV show -> IMMUTABLE_7D; Returning Series -> stays DETAIL_12H
+        let ended_tv = br#"{"id":1396,"status":"Ended"}"#;
+        assert_eq!(
+            select_effective_policy(
+                ProviderKind::Tmdb,
+                "/tv/1396",
+                CachePolicy::DETAIL_12H,
+                ended_tv,
+                now
+            ),
+            CachePolicy::IMMUTABLE_7D
+        );
+        let active_tv = br#"{"id":1,"status":"Returning Series"}"#;
+        assert_eq!(
+            select_effective_policy(
+                ProviderKind::Tmdb,
+                "/tv/1",
+                CachePolicy::DETAIL_12H,
+                active_tv,
+                now
+            ),
+            CachePolicy::DETAIL_12H
+        );
+
+        // Ended TVDB extended series & episodes -> IMMUTABLE_7D
+        let tvdb_ended = br#"{"data":{"id":81189,"status":{"name":"Ended"}}}"#;
+        assert_eq!(
+            select_effective_policy(
+                ProviderKind::Tvdb,
+                "/series/81189/extended",
+                CachePolicy::DETAIL_12H,
+                tvdb_ended,
+                now
+            ),
+            CachePolicy::IMMUTABLE_7D
+        );
+        let tvdb_eps_ended =
+            br#"{"data":{"series":{"status":{"name":"Ended"}},"episodes":[]}}"#;
+        assert_eq!(
+            select_effective_policy(
+                ProviderKind::Tvdb,
+                "/series/81189/episodes/default",
+                CachePolicy::DETAIL_12H,
+                tvdb_eps_ended,
+                now
+            ),
+            CachePolicy::IMMUTABLE_7D
+        );
     }
 }

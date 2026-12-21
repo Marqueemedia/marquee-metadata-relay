@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::net::TcpListener;
@@ -9,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 use marquee_metadata_relay::cache::unix_now;
 use marquee_metadata_relay::config::Config;
 use marquee_metadata_relay::routes::{AppState, build_router};
+use marquee_metadata_relay::tvdb_invalidator::sync_tvdb_updates_once;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -18,25 +20,56 @@ async fn main() -> Result<()> {
     let state = AppState::from_config(&cfg).await?;
     let cancel = CancellationToken::new();
 
-    // Spawn periodic L2 cache pruning & per-IP limiter cleanup task.
-    let prune_state = state.clone();
-    let prune_cancel = cancel.clone();
+    // Spawn periodic L2 cache pruning, batched last_hit_at flusher, & per-IP limiter cleanup task.
+    let maint_state = state.clone();
+    let maint_cancel = cancel.clone();
     let prune_interval = cfg.prune_interval;
-    let prune_handle = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(prune_interval);
-        ticker.tick().await; // skip immediate tick
+    let maint_handle = tokio::spawn(async move {
+        let mut prune_ticker = tokio::time::interval(prune_interval);
+        prune_ticker.tick().await; // skip immediate tick
+        let mut touch_ticker = tokio::time::interval(Duration::from_secs(60));
+        touch_ticker.tick().await; // skip immediate tick
         loop {
             tokio::select! {
-                _ = prune_cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    prune_state.limiters.retain_recent();
-                    if let Err(e) = prune_state.cache.prune(unix_now()).await {
+                _ = maint_cancel.cancelled() => break,
+                _ = touch_ticker.tick() => {
+                    maint_state.cache.flush_pending_touches().await;
+                }
+                _ = prune_ticker.tick() => {
+                    maint_state.limiters.retain_recent();
+                    maint_state.cache.flush_pending_touches().await;
+                    if let Err(e) = maint_state.cache.prune(unix_now()).await {
                         warn!(error = %e, "L2 cache prune failed");
                     }
                 }
             }
         }
     });
+
+    // Optional background TVDB /v4/updates?type=series poller that marks changed series stale.
+    let tvdb_sync_handle = if cfg.tvdb_api_key.is_some()
+        && !cfg.tvdb_sync_updates_interval.is_zero()
+    {
+        let sync_state = state.clone();
+        let sync_cancel = cancel.clone();
+        let sync_interval = cfg.tvdb_sync_updates_interval.max(Duration::from_secs(60));
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(sync_interval);
+            ticker.tick().await; // skip immediate tick on startup
+            loop {
+                tokio::select! {
+                    _ = sync_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if let Err(e) = sync_tvdb_updates_once(&sync_state).await {
+                            warn!(error = %e, "Background TVDB /updates invalidation poll failed");
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let router = build_router(state.clone());
     let listener = TcpListener::bind(cfg.bind_addr)
@@ -50,6 +83,7 @@ async fn main() -> Result<()> {
         tvdb_enabled = cfg.tvdb_api_key.is_some(),
         tmdb_upstream_rps = cfg.upstream_rps,
         tvdb_upstream_rps = cfg.tvdb_upstream_rps,
+        tvdb_updates_sync_secs = cfg.tvdb_sync_updates_interval.as_secs(),
         private_mode = cfg.relay_auth_token.is_some(),
         "marquee-metadata-relay listening"
     );
@@ -63,7 +97,10 @@ async fn main() -> Result<()> {
     .context("HTTP server error")?;
 
     cancel.cancel();
-    let _ = prune_handle.await;
+    let _ = maint_handle.await;
+    if let Some(h) = tvdb_sync_handle {
+        let _ = h.await;
+    }
     state.shutdown().await;
     info!("marquee-metadata-relay shut down cleanly");
     Ok(())

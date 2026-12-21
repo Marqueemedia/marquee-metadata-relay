@@ -7,10 +7,10 @@ Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata
 - **Dual-provider strict allowlists:**
   - **TMDB v3 (`/3/*`):** 15 read-only `GET` route patterns (18 endpoints) matching Marquee's movie/TV/discover/people usage (strips client `api_key` and unused query params, canonicalizes BCP-47 `language` tags, query parameters, and `append_to_response`).
   - **TheTVDB v4 (`/v4/*`):** 6 read-only `GET` endpoints (`/languages`, `/series/{id}/extended`, `/series/{id}/episodes/{season_type}[/{lang}]`, `/search`, `/search/remoteid/{id}`, `/updates`) with server-side JWT `POST /login` management, proactive 24-day refresh, 401 auto-retry, all 8 official season types, 2–4 char language codes (including `zhtw`), and 15-minute `/updates?since=` bucketing with 90-day bounds. Never exposes `/v4/login` publicly.
-- **3-tier caching:**
-  - **Tier 0:** Cloudflare Free Edge CDN via `Cache-Control: public, max-age=..., s-maxage=..., stale-while-revalidate=...`
-  - **Tier 1:** Bounded in-memory LRU (`moka`) storing gzip-compressed JSON
-  - **Tier 2:** Persistent SQLite (WAL mode) with automatic TTL + LRU size pruning
+- **3-tier caching (10k-user scale ready):**
+  - **Tier 0:** Cloudflare Free Edge CDN + Smart Tiered Cache via `Cache-Control: public, max-age=..., s-maxage=..., stale-while-revalidate=..., stale-if-error=...`
+  - **Tier 1:** Bounded in-memory LRU (`moka`) storing gzip-compressed JSON (search queries stay L1-only so one-off typos never churn disk)
+  - **Tier 2:** Persistent SQLite (WAL mode) with batched `last_hit_at` writes, chunked `incremental_vacuum`, age/status-aware `7d` TTLs for catalog movies & ended TV series, and optional TVDB `/v4/updates`-driven proactive stale marking
 - **Singleflight coalescing + overload protection:** Concurrent cache misses for the same key share 1 detached upstream request (cancellation-safe); bounded per-provider concurrency & wait timeouts shed excess misses with `503 Service Unavailable` + `Retry-After`.
 - **Stale-while-revalidate & stale-if-error:** Serves stale cached responses immediately while refreshing in the background (with capped SWR concurrency), and falls back to expired SQLite `200 OK` entries (`STALE-IF-ERROR`) if TMDB/TVDB has an outage.
 - **Zero-copy gzip & `ETag` (`304 Not Modified`):** Streams pre-compressed gzip bytes directly when `Accept-Encoding: gzip` is present and supports RFC 9110 weak `ETag` / `If-None-Match` revalidation.

@@ -65,6 +65,8 @@ pub struct Config {
     pub metrics_token: Option<SecretString>,
     /// Interval between background L2 cache pruning passes.
     pub prune_interval: Duration,
+    /// Interval between background TVDB `/updates?type=series` cache invalidation polls (0 = disabled).
+    pub tvdb_sync_updates_interval: Duration,
     /// Whether to emit JSON logs instead of human-readable logs.
     pub log_json: bool,
 }
@@ -111,6 +113,7 @@ impl Config {
         let trust_cf_header = parse_bool_env("TRUST_CF_HEADER", true);
         let trust_xff_header = parse_bool_env("TRUST_XFF_HEADER", false);
         let prune_interval_secs = parse_env("PRUNE_INTERVAL_SECS", 900)?;
+        let tvdb_sync_updates_secs = parse_env("TVDB_SYNC_UPDATES_SECS", 900u64)?;
         let log_json = parse_bool_env("LOG_JSON", false);
 
         let relay_auth_token = opt_secret_env("RELAY_AUTH_TOKEN");
@@ -144,6 +147,7 @@ impl Config {
             relay_auth_token,
             metrics_token,
             prune_interval: Duration::from_secs(prune_interval_secs.max(10)),
+            tvdb_sync_updates_interval: Duration::from_secs(tvdb_sync_updates_secs),
             log_json,
         })
     }
