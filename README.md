@@ -1,6 +1,6 @@
 # marquee-metadata-relay (TMDB v3 + TVDB v4 Metadata Relay)
 
-Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata proxy relay for **Marquee**, designed to run at **\$0/mo** on an Oracle Cloud Free Tier VPS behind **Cloudflare Free CDN** (`metadata.marqueemedia.org` / `tmdb.marqueemedia.org`).
+Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata proxy relay for **Marquee**, designed to run at **\$0/mo** on an Oracle Cloud Free Tier VPS behind **Cloudflare Free CDN** (`metadata.getmarquee.org`).
 
 ## Features
 
@@ -28,9 +28,9 @@ Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata
    docker compose --profile tunnel up -d --build
    ```
 
-3. In **Cloudflare Zero Trust → Networks → Tunnels**, map public hostname(s):
-   - **Subdomain:** `metadata` (and optionally keep `tmdb` aliased)
-   - **Domain:** `marqueemedia.org`
+3. In **Cloudflare Zero Trust → Networks → Tunnels**, map public hostname:
+   - **Subdomain:** `metadata`
+   - **Domain:** `getmarquee.org`
    - **Service:** `http://metadata-relay:8080`
 
 4. **Important — Add 1 Free Cloudflare Cache Rule** (Cloudflare does not cache JSON API paths by default):
@@ -42,8 +42,8 @@ Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata
 
 5. Verify edge + origin caching:
    ```bash
-   curl -i "https://metadata.marqueemedia.org/3/configuration"
-   curl -i "https://metadata.marqueemedia.org/v4/languages"
+   curl -i "https://metadata.getmarquee.org/3/configuration"
+   curl -i "https://metadata.getmarquee.org/v4/languages"
    # Expect:
    #   X-Marquee-Cache: MISS (first call), then HIT-L1 or CF-Cache-Status: HIT
    #   Cache-Control: public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800

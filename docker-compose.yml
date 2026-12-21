@@ -26,7 +26,7 @@ services:
           memory: 512M
 
   # Optional: Zero-port-exposure Cloudflare Tunnel for Oracle Free Tier VPS.
-  # Set CLOUDFLARE_TUNNEL_TOKEN in .env and point metadata.marqueemedia.org -> http://metadata-relay:8080
+  # Set CLOUDFLARE_TUNNEL_TOKEN in .env and point metadata.getmarquee.org -> http://metadata-relay:8080
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: marquee-metadata-cloudflared
