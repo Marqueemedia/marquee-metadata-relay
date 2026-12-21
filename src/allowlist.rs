@@ -111,9 +111,15 @@ pub enum AllowlistError {
     BadRequest(String),
 }
 
-const ALLOWED_MOVIE_APPEND_TOKENS: &[&str] = &["credits", "external_ids", "release_dates"];
+const ALLOWED_MOVIE_APPEND_TOKENS: &[&str] = &[
+    "alternative_titles",
+    "credits",
+    "external_ids",
+    "release_dates",
+];
 const ALLOWED_TV_APPEND_TOKENS: &[&str] = &[
     "aggregate_credits",
+    "alternative_titles",
     "content_ratings",
     "credits",
     "external_ids",
@@ -1032,6 +1038,10 @@ mod tests {
             Err(AllowlistError::BadRequest(_))
         ));
         assert!(matches!(
+            canonicalize_tmdb_request("person/287", Some("append_to_response=alternative_titles")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
             canonicalize_tmdb_request("discover/movie", Some("release_date.lte=2026-99-99")),
             Err(AllowlistError::BadRequest(_))
         ));
@@ -1041,8 +1051,8 @@ mod tests {
     fn allows_all_marquee_endpoints() {
         let samples = [
             ("configuration", None),
-            ("movie/550", Some("append_to_response=external_ids,release_dates,credits&language=en-US")),
-            ("tv/1396", Some("append_to_response=external_ids,content_ratings,aggregate_credits&language=en-US")),
+            ("movie/550", Some("append_to_response=alternative_titles,credits,external_ids,release_dates&language=en-US")),
+            ("tv/1396", Some("append_to_response=aggregate_credits,alternative_titles,content_ratings,external_ids&language=en-US")),
             ("tv/1396/season/0", Some("language=en-US")),
             ("collection/10", Some("language=en-US")),
             ("find/tt0137523", Some("external_source=imdb_id&language=en-US")),

@@ -24,7 +24,7 @@ Apply these rules whenever Marquee builds a relay URL:
    - Do **not** append `api_key=...` (TMDB) or `apikey=...` / `token=...` (TVDB) to relay requests.
    - The relay injects its own upstream credentials; passing user keys in the URL busts Cloudflare's Tier-0 edge cache.
 2. **Sort query parameters alphabetically** and **sort `append_to_response` tokens alphabetically**
-   - Good: `/3/movie/438631?append_to_response=credits,external_ids,release_dates&language=en-US`
+   - Good: `/3/movie/438631?append_to_response=alternative_titles,credits,external_ids,release_dates&language=en-US`
    - Bad: `/3/movie/438631?language=en-us&append_to_response=release_dates,credits,external_ids&api_key=abc`
 3. **Omit default values**
    - **TMDB:** Omit `page=1` and `include_adult=false`.
@@ -80,10 +80,10 @@ Only read-only `GET` requests matching the routes below are allowed (all others 
 | Endpoint | Allowed Query Parameters | Origin Fresh / Edge TTL |
 |---|---|---|
 | `/3/configuration` | *(none)* | 24h / 24h |
-| `/3/movie/{id}` | `append_to_response` (`credits`, `external_ids`, `release_dates`), `language` | 24h / 6h |
+| `/3/movie/{id}` | `append_to_response` (`alternative_titles`, `credits`, `external_ids`, `release_dates`), `language` | 24h / 6h |
 | `/3/movie/{id}/recommendations` | `language`, `page` (`1..100`) | 24h / 6h |
 | `/3/movie/upcoming` | `language`, `region`, `page` (`1..100`) | 2h / 1h |
-| `/3/tv/{id}` | `append_to_response` (`aggregate_credits`, `content_ratings`, `credits`, `external_ids`), `language` | 12h / 4h |
+| `/3/tv/{id}` | `append_to_response` (`aggregate_credits`, `alternative_titles`, `content_ratings`, `credits`, `external_ids`), `language` | 12h / 4h |
 | `/3/tv/{id}/season/{season}` | `language` | 12h / 4h |
 | `/3/tv/{id}/episode_groups` | `language` | 24h / 6h |
 | `/3/tv/episode_group/{group_id}` | `language` | 24h / 6h |
