@@ -11,6 +11,9 @@ services:
       CACHE_DB_PATH: "/data/cache.db"
       TRUST_CF_HEADER: "true"
       LOG_JSON: "true"
+      # Optional: set PUID/PGID (e.g. 99/100 for Unraid nobody:users)
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
     volumes:
       - relay_data:/data
     # Bind only to loopback when using Cloudflare Tunnel (cloudflared) below.

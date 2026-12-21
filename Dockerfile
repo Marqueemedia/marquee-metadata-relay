@@ -12,20 +12,23 @@ COPY src ./src
 RUN touch src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gosu \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 1000 --create-home --home-dir /data marquee
 
 WORKDIR /data
 COPY --from=builder /app/target/release/marquee-metadata-relay /usr/local/bin/marquee-metadata-relay
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 
-USER marquee
 EXPOSE 8080
 
 ENV BIND_ADDR=0.0.0.0:8080 \
-    CACHE_DB_PATH=/data/cache.db
+    CACHE_DB_PATH=/data/cache.db \
+    PUID=1000 \
+    PGID=1000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
 
-ENTRYPOINT ["/usr/local/bin/marquee-metadata-relay"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
