@@ -3,13 +3,22 @@
 FROM rust:1.94-bookworm AS builder
 WORKDIR /app
 
-# Cache dependencies first
-COPY Cargo.toml Cargo.lock* ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
+# Cache dependencies first (both lib and bin targets)
+COPY Cargo.toml Cargo.lock ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    mkdir -p src \
+    && echo "pub fn _stub() {}" > src/lib.rs \
+    && echo "fn main() {}" > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src
 
 # Build the real binary
 COPY src ./src
-RUN touch src/main.rs && cargo build --release
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    touch src/lib.rs src/main.rs \
+    && cargo build --release --locked
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gosu \
