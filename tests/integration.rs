@@ -1,8 +1,10 @@
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header as http_header};
+use flate2::read::GzDecoder;
 use http_body_util::BodyExt;
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -77,6 +79,7 @@ async fn caches_l1_and_persists_to_l2_across_restarts() {
             "append_to_response",
             "credits,external_ids,release_dates",
         ))
+        .and(header("accept", "application/json"))
         .and(header(
             "authorization",
             "Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ0ZXN0Iiwic3ViIjoidGVzdCJ9.signature_padding_for_v4_bearer",
@@ -93,10 +96,10 @@ async fn caches_l1_and_persists_to_l2_across_restarts() {
     let state = AppState::from_config(&cfg).await.unwrap();
     let app = build_router(state);
 
-    // 1. First request -> MISS (also strips client api_key & reorders append_to_response)
+    // 1. First request -> MISS (also strips client api_key, normalizes en-us -> en-US & reorders append_to_response)
     let (status, cache_hdr, body) = send_get(
         &app,
-        "/3/movie/438631?api_key=client_junk&language=en-US&append_to_response=release_dates,credits,external_ids",
+        "/3/movie/438631?api_key=client_junk&language=en-us&append_to_response=release_dates,credits,external_ids",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -113,7 +116,41 @@ async fn caches_l1_and_persists_to_l2_across_restarts() {
     assert_eq!(cache_hdr, "HIT-L1");
     assert_eq!(body["title"], "Dune");
 
-    // 3. New AppState on the same SQLite DB (cold L1) -> HIT-L2 (still 0 extra upstream calls!)
+    // 3. Zero-copy gzip passthrough when client sends Accept-Encoding: gzip
+    let gz_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/438631?language=en-US&append_to_response=credits,external_ids,release_dates")
+                .header(http_header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), StatusCode::OK);
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get(http_header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get("x-marquee-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT-L1")
+    );
+    let gz_bytes = gz_resp.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = GzDecoder::new(&gz_bytes[..]);
+    let mut plain = Vec::new();
+    decoder.read_to_end(&mut plain).unwrap();
+    let gz_json: Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(gz_json["title"], "Dune");
+
+    // 4. New AppState on the same SQLite DB (cold L1) -> HIT-L2 (still 0 extra upstream calls!)
     let state2 = AppState::from_config(&cfg).await.unwrap();
     let app2 = build_router(state2);
     let (status, cache_hdr, body) = send_get(
@@ -167,7 +204,7 @@ async fn coalesces_concurrent_misses_with_singleflight() {
 }
 
 #[tokio::test]
-async fn negatively_caches_upstream_404_and_rejects_disallowed_routes() {
+async fn negatively_caches_upstream_404_rejects_disallowed_and_non_json_200() {
     let mock_server = MockServer::start().await;
     let db_dir = TempDir::new().unwrap();
 
@@ -177,6 +214,17 @@ async fn negatively_caches_upstream_404_and_rejects_disallowed_routes() {
             "status_code": 34,
             "status_message": "The resource you requested could not be found."
         })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/movie/999999"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<html><body>WAF Challenge</body></html>"),
+        )
         .expect(1)
         .mount(&mock_server)
         .await;
@@ -193,6 +241,11 @@ async fn negatively_caches_upstream_404_and_rejects_disallowed_routes() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(cache_hdr, "HIT-L1");
 
+    // Stray HTML 200 response from upstream is rejected as 502 and never cached.
+    let (status, cache_hdr, _) = send_get(&app, "/3/movie/999999").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(cache_hdr, "");
+
     // Non-allowlisted endpoint returns 404 without hitting upstream.
     let (status, cache_hdr, _) = send_get(&app, "/3/account/1/lists").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -204,7 +257,7 @@ async fn negatively_caches_upstream_404_and_rejects_disallowed_routes() {
 }
 
 #[tokio::test]
-async fn serves_stale_while_revalidating_in_background() {
+async fn serves_stale_with_short_edge_ttl_while_revalidating_in_background() {
     let mock_server = MockServer::start().await;
     let db_dir = TempDir::new().unwrap();
 
@@ -232,22 +285,68 @@ async fn serves_stale_while_revalidating_in_background() {
 
     let app = build_router(state);
 
-    // First call immediately returns stale v1 and triggers background refresh.
-    let (status, cache_hdr, body) = send_get(&app, "/3/configuration").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(cache_hdr, "STALE");
+    // First call immediately returns stale v1 with short edge TTL and triggers background refresh.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/configuration")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-marquee-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("STALE")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(http_header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=30, s-maxage=30")
+    );
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap();
     assert_eq!(body["version"], 1);
 
-    // Give background task a moment to complete, then verify fresh v2 is served.
+    // Give background task a moment to complete, then verify fresh v2 is served with full TTL.
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let (status, cache_hdr, body) = send_get(&app, "/3/configuration").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(cache_hdr, "HIT-L1");
-    assert_eq!(body["version"], 2);
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/configuration")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(
+        resp2
+            .headers()
+            .get("x-marquee-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT-L1")
+    );
+    assert_eq!(
+        resp2
+            .headers()
+            .get(http_header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800")
+    );
+    let body2_bytes = resp2.into_body().collect().await.unwrap().to_bytes();
+    let body2: Value = serde_json::from_slice(&body2_bytes).unwrap();
+    assert_eq!(body2["version"], 2);
 }
 
 #[tokio::test]
-async fn enforces_private_relay_auth_token_when_configured() {
+async fn enforces_private_relay_auth_token_and_private_cache_control() {
     let mock_server = MockServer::start().await;
     let db_dir = TempDir::new().unwrap();
 
@@ -267,7 +366,7 @@ async fn enforces_private_relay_auth_token_when_configured() {
     let (status, _, _) = send_get(&app, "/3/configuration").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Valid token -> 200
+    // Valid token -> 200 with private Cache-Control and Authorization in Vary.
     let resp = app
         .clone()
         .oneshot(
@@ -280,6 +379,18 @@ async fn enforces_private_relay_auth_token_when_configured() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(http_header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(http_header::VARY)
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept-Encoding, Authorization")
+    );
 }
 
 #[tokio::test]
@@ -288,9 +399,13 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_and_bucketed_updates() {
     let tvdb_mock = MockServer::start().await;
     let db_dir = TempDir::new().unwrap();
 
+    let bucket_ts = ((unix_now() - 1800) / 900) * 900;
+    let bucket_str = bucket_ts.to_string();
+
     // First login returns jwt-1, second login (after 401) returns jwt-2.
     Mock::given(method("POST"))
         .and(path("/login"))
+        .and(header("accept", "application/json"))
         .and(body_partial_json(json!({ "apikey": "test-tvdb-dev-key" })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "data": { "token": "jwt-1" }
@@ -313,6 +428,7 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_and_bucketed_updates() {
     Mock::given(method("GET"))
         .and(path("/series/81189/extended"))
         .and(query_param("meta", "translations"))
+        .and(header("accept", "application/json"))
         .and(header("authorization", "Bearer jwt-1"))
         .respond_with(ResponseTemplate::new(401))
         .expect(1)
@@ -322,6 +438,7 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_and_bucketed_updates() {
     Mock::given(method("GET"))
         .and(path("/series/81189/extended"))
         .and(query_param("meta", "translations"))
+        .and(header("accept", "application/json"))
         .and(header("authorization", "Bearer jwt-2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "data": { "id": 81189, "name": "Breaking Bad" }
@@ -330,14 +447,15 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_and_bucketed_updates() {
         .mount(&tvdb_mock)
         .await;
 
-    // Bucketed /updates: two timestamps within the same 900s bucket hit upstream once.
+    // Bucketed /updates: two timestamps within the same 900s bucket hit upstream once with page=0.
     Mock::given(method("GET"))
         .and(path("/updates"))
-        .and(query_param("since", "1700000100"))
+        .and(query_param("since", bucket_str.as_str()))
         .and(query_param("type", "series"))
+        .and(query_param("page", "0"))
         .and(header("authorization", "Bearer jwt-2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": [{ "entityType": "series", "recordId": 81189, "method": "update", "timeStamp": 1700000200 }]
+            "data": [{ "entityType": "series", "recordId": 81189, "method": "update", "timeStamp": bucket_ts + 100 }]
         })))
         .expect(1)
         .mount(&tvdb_mock)
@@ -347,9 +465,22 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_and_bucketed_updates() {
     let state = AppState::from_config(&cfg).await.unwrap();
     let app = build_router(state);
 
-    // 1. /healthz reports both providers enabled.
-    let (status, _, health) = send_get(&app, "/healthz").await;
-    assert_eq!(status, StatusCode::OK);
+    // 1. /healthz reports both providers enabled and sets Cache-Control: no-store.
+    let health_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    assert_eq!(
+        health_resp
+            .headers()
+            .get(http_header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let health_bytes = health_resp.into_body().collect().await.unwrap().to_bytes();
+    let health: Value = serde_json::from_slice(&health_bytes).unwrap();
     assert_eq!(health["tmdb_enabled"], true);
     assert_eq!(health["tvdb_enabled"], true);
 
@@ -368,29 +499,51 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_and_bucketed_updates() {
     assert_eq!(body["data"]["name"], "Breaking Bad");
 
     // 4. Bucketed /updates shares cache across timestamps in the same 15-min bucket.
-    // Note: 1700000100 / 900 * 900 == 1700000100, and 1700000500 / 900 * 900 == 1700000100.
-    let (status, cache_hdr, _) = send_get(&app, "/v4/updates?since=1700000250").await;
+    let (status, cache_hdr, _) =
+        send_get(&app, &format!("/v4/updates?since={}", bucket_ts + 150)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cache_hdr, "MISS");
 
-    let (status, cache_hdr, _) = send_get(&app, "/v4/updates?since=1700000899").await;
+    let (status, cache_hdr, _) = send_get(
+        &app,
+        &format!("/v4/updates?since={}&page=0", bucket_ts + 799),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cache_hdr, "HIT-L1");
+
+    // Ancient `since` timestamp is rejected with 400.
+    let (status, _, _) = send_get(&app, "/v4/updates?since=100").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // 5. Public /v4/login is strictly rejected.
     let (status, _, _) = send_get(&app, "/v4/login").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // 6. /metrics exposes per-provider TMDB and TVDB breakdowns alongside totals.
-    let (status, _, metrics) = send_get(&app, "/metrics").await;
-    assert_eq!(status, StatusCode::OK);
+    // 6. /metrics exposes per-provider TMDB and TVDB breakdowns alongside totals & no-store.
+    let metrics_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    assert_eq!(
+        metrics_resp
+            .headers()
+            .get(http_header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let metrics_bytes = metrics_resp.into_body().collect().await.unwrap().to_bytes();
+    let metrics: Value = serde_json::from_slice(&metrics_bytes).unwrap();
     assert_eq!(metrics["providers"]["tmdb"]["requests_total"], 0);
-    assert_eq!(metrics["providers"]["tvdb"]["requests_total"], 5);
+    assert_eq!(metrics["providers"]["tvdb"]["requests_total"], 6);
     assert_eq!(metrics["providers"]["tvdb"]["misses"], 2);
     assert_eq!(metrics["providers"]["tvdb"]["hits_l1"], 2);
+    assert_eq!(metrics["providers"]["tvdb"]["rejected_bad_request"], 1);
     assert_eq!(metrics["providers"]["tvdb"]["rejected_not_found"], 1);
     assert_eq!(metrics["providers"]["tvdb"]["upstream_requests"], 2);
-    assert_eq!(metrics["requests_total"], 5);
+    assert_eq!(metrics["requests_total"], 6);
 }
 
 #[tokio::test]
@@ -406,7 +559,8 @@ async fn live_tvdb_relay_smoke() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         upstream_base_url: marquee_metadata_relay::config::DEFAULT_TMDB_UPSTREAM_URL.to_string(),
         tmdb_api_token: None,
-        tvdb_upstream_base_url: marquee_metadata_relay::config::DEFAULT_TVDB_UPSTREAM_URL.to_string(),
+        tvdb_upstream_base_url: marquee_metadata_relay::config::DEFAULT_TVDB_UPSTREAM_URL
+            .to_string(),
         tvdb_api_key: Some(SecretString::from(api_key)),
         tvdb_pin: pin,
         cache_db_path: db_dir.path().join("cache.db"),

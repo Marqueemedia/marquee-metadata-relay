@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use url::form_urlencoded;
 
+use crate::cache::unix_now;
+
 /// Caching TTL policy for a matched metadata route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachePolicy {
@@ -59,7 +61,13 @@ impl CachePolicy {
         negative_404_ttl_secs: 300,
     };
 
-    pub fn cache_control_header(&self, status_code: u16) -> String {
+    pub fn cache_control_header(&self, status_code: u16, is_stale: bool, is_private: bool) -> String {
+        if is_private {
+            return "private, no-store".to_string();
+        }
+        if is_stale {
+            return "public, max-age=30, s-maxage=30".to_string();
+        }
         if status_code == 404 {
             return format!(
                 "public, max-age=300, s-maxage={}",
@@ -75,7 +83,7 @@ impl CachePolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalRequest {
-    /// Normalized path starting with `/` (without `/3` prefix), e.g. `/movie/438631`.
+    /// Normalized path starting with `/` (without `/3` or `/v4` prefix), e.g. `/movie/438631`.
     pub upstream_path: String,
     /// Sorted, validated `(key, value)` query pairs to forward upstream.
     pub query_pairs: Vec<(String, String)>,
@@ -111,11 +119,25 @@ const ALLOWED_SORT_BY: &[&str] = &[
     "vote_count.desc",
 ];
 
-const ALLOWED_TVDB_SEASON_TYPES: &[&str] = &["default", "official", "absolute", "dvd"];
+const ALLOWED_TVDB_SEASON_TYPES: &[&str] = &[
+    "default",
+    "official",
+    "dvd",
+    "absolute",
+    "alternate",
+    "regional",
+    "altdvd",
+    "alttwo",
+];
 const ALLOWED_TVDB_META_TOKENS: &[&str] = &["translations", "episodes"];
-const ALLOWED_TVDB_UPDATE_ACTIONS: &[&str] = &["update", "delete"];
+const ALLOWED_TVDB_UPDATE_ACTIONS: &[&str] = &["create", "update", "delete"];
+const ALLOWED_TVDB_UPDATE_TYPES: &[&str] = &["series", "episodes", "seasons"];
 /// Floor `/v4/updates?since=` timestamps to 15-minute buckets so all Marquee instances share cache entries.
 const TVDB_UPDATES_SINCE_BUCKET_SECS: i64 = 900;
+/// Maximum historical age accepted for `/v4/updates?since=` (90 days) to prevent `since=0` / cache-busting.
+const TVDB_UPDATES_MAX_AGE_SECS: i64 = 90 * 24 * 3600;
+/// Maximum future clock skew tolerated on `/v4/updates?since=` (1 hour; clamped to `now`).
+const TVDB_UPDATES_MAX_FUTURE_SKEW_SECS: i64 = 3600;
 
 /// Validates and canonicalizes a TMDB v3 path (without the leading `/3`) and raw query string.
 pub fn canonicalize_tmdb_request(
@@ -134,7 +156,7 @@ pub fn canonicalize_tmdb_request(
             ["configuration"] => ("/configuration".to_string(), &[], CachePolicy::CONFIGURATION),
             ["movie", "upcoming"] => (
                 "/movie/upcoming".to_string(),
-                &["language", "region", "include_adult", "page"],
+                &["language", "region", "page"],
                 CachePolicy::SEARCH_DISCOVER_2H,
             ),
             ["movie", id] => {
@@ -182,7 +204,7 @@ pub fn canonicalize_tmdb_request(
                 let id = parse_positive_i32(id, "tv id")?;
                 (
                     format!("/tv/{id}/episode_groups"),
-                    &[],
+                    &["language"],
                     CachePolicy::DETAIL_24H,
                 )
             }
@@ -246,7 +268,7 @@ pub fn canonicalize_tmdb_request(
             }
             ["trending", media @ ("all" | "tv"), "week"] => (
                 format!("/trending/{media}/week"),
-                &["language", "region", "include_adult", "page"],
+                &["language", "page"],
                 CachePolicy::SEARCH_DISCOVER_2H,
             ),
             ["discover", "movie"] => (
@@ -320,6 +342,15 @@ pub fn canonicalize_tvdb_request(
     raw_path: &str,
     raw_query: Option<&str>,
 ) -> Result<CanonicalRequest, AllowlistError> {
+    canonicalize_tvdb_request_at(raw_path, raw_query, unix_now())
+}
+
+/// Deterministic variant of [`canonicalize_tvdb_request`] accepting the current Unix timestamp.
+pub fn canonicalize_tvdb_request_at(
+    raw_path: &str,
+    raw_query: Option<&str>,
+    now_unix: i64,
+) -> Result<CanonicalRequest, AllowlistError> {
     let trimmed = raw_path.trim_matches('/');
     let segments: Vec<&str> = if trimmed.is_empty() {
         Vec::new()
@@ -327,6 +358,7 @@ pub fn canonicalize_tvdb_request(
         trimmed.split('/').collect()
     };
 
+    let mut is_episodes_route = false;
     let (upstream_path, allowed_params, policy): (String, &[&str], CachePolicy) =
         match segments.as_slice() {
             ["languages"] => ("/languages".to_string(), &[], CachePolicy::CONFIGURATION),
@@ -339,15 +371,17 @@ pub fn canonicalize_tvdb_request(
                 )
             }
             ["series", id, "episodes", season_type] => {
+                is_episodes_route = true;
                 let id = parse_positive_i32(id, "series id")?;
                 let clean_type = validate_tvdb_season_type(season_type)?;
                 (
                     format!("/series/{id}/episodes/{clean_type}"),
-                    &["page"],
+                    &["page", "season", "episodeNumber", "airDate"],
                     CachePolicy::DETAIL_12H,
                 )
             }
             ["series", id, "episodes", season_type, lang] => {
+                is_episodes_route = true;
                 let id = parse_positive_i32(id, "series id")?;
                 let clean_type = validate_tvdb_season_type(season_type)?;
                 let clean_lang = validate_tvdb_lang(lang)?;
@@ -359,7 +393,7 @@ pub fn canonicalize_tvdb_request(
             }
             ["search"] => (
                 "/search".to_string(),
-                &["query", "type", "year", "limit", "offset"],
+                &["query", "q", "type", "year", "limit", "offset", "primaryLanguage"],
                 CachePolicy::SEARCH_DISCOVER_2H,
             ),
             ["search", "remoteid", remote_id] => {
@@ -379,19 +413,31 @@ pub fn canonicalize_tvdb_request(
         };
 
     let mut normalized = BTreeMap::<String, String>::new();
+    let mut legacy_q: Option<String> = None;
     if let Some(qs) = raw_query {
         for (k, v) in form_urlencoded::parse(qs.as_bytes()) {
             let key = k.as_ref();
             if key == "apikey" || key == "token" || !allowed_params.contains(&key) {
                 continue;
             }
-            if let Some(clean_val) = normalize_tvdb_param(&upstream_path, key, v.as_ref())? {
+            if key == "q" {
+                if let Some(clean_val) = normalize_tvdb_param(&upstream_path, "query", v.as_ref(), now_unix)? {
+                    legacy_q = Some(clean_val);
+                }
+                continue;
+            }
+            if let Some(clean_val) = normalize_tvdb_param(&upstream_path, key, v.as_ref(), now_unix)? {
                 normalized.insert(key.to_string(), clean_val);
             }
         }
     }
 
     if upstream_path == "/search" {
+        if !normalized.contains_key("query")
+            && let Some(q_val) = legacy_q
+        {
+            normalized.insert("query".to_string(), q_val);
+        }
         if !normalized.contains_key("query") {
             return Err(AllowlistError::BadRequest(
                 "Missing required 'query' parameter".to_string(),
@@ -403,6 +449,14 @@ pub fn canonicalize_tvdb_request(
             .or_insert_with(|| "series".to_string());
     }
 
+    if is_episodes_route {
+        // TVDB v4 OpenAPI marks `page` (0-indexed) as required; normalize missing `page` -> `0`
+        // so omitted and explicit `page=0` share a single cache entry.
+        normalized
+            .entry("page".to_string())
+            .or_insert_with(|| "0".to_string());
+    }
+
     if upstream_path == "/updates" {
         if !normalized.contains_key("since") {
             return Err(AllowlistError::BadRequest(
@@ -412,6 +466,9 @@ pub fn canonicalize_tvdb_request(
         normalized
             .entry("type".to_string())
             .or_insert_with(|| "series".to_string());
+        normalized
+            .entry("page".to_string())
+            .or_insert_with(|| "0".to_string());
     }
 
     let query_pairs: Vec<(String, String)> = normalized.into_iter().collect();
@@ -445,7 +502,7 @@ fn validate_tvdb_season_type(raw: &str) -> Result<String, AllowlistError> {
 
 fn validate_tvdb_lang(raw: &str) -> Result<String, AllowlistError> {
     let low = raw.trim().to_ascii_lowercase();
-    if !(2..=3).contains(&low.len()) || !low.chars().all(|c| c.is_ascii_alphabetic()) {
+    if !(2..=4).contains(&low.len()) || !low.chars().all(|c| c.is_ascii_alphabetic()) {
         return Err(AllowlistError::BadRequest(format!(
             "Invalid TVDB language code '{raw}'"
         )));
@@ -457,6 +514,7 @@ fn normalize_tvdb_param(
     upstream_path: &str,
     key: &str,
     raw: &str,
+    now_unix: i64,
 ) -> Result<Option<String>, AllowlistError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -497,6 +555,18 @@ fn normalize_tvdb_param(
             }
             Ok(Some(page.to_string()))
         }
+        "season" | "episodeNumber" => {
+            let val = parse_non_negative_i32(trimmed, key)?;
+            Ok(Some(val.to_string()))
+        }
+        "airDate" => {
+            if !is_iso_date(trimmed) {
+                return Err(AllowlistError::BadRequest(
+                    "Invalid 'airDate' parameter (expected YYYY-MM-DD)".to_string(),
+                ));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
         "query" => {
             let collapsed = trimmed
                 .split_whitespace()
@@ -509,9 +579,16 @@ fn normalize_tvdb_param(
                 Ok(Some(collapsed))
             }
         }
+        "primaryLanguage" => Ok(Some(validate_tvdb_lang(trimmed)?)),
         "type" => {
             let low = trimmed.to_ascii_lowercase();
-            if low != "series" {
+            if upstream_path == "/updates" {
+                if !ALLOWED_TVDB_UPDATE_TYPES.contains(&low.as_str()) {
+                    return Err(AllowlistError::BadRequest(format!(
+                        "Unsupported TVDB updates type '{trimmed}' (allowed: series, episodes, seasons)"
+                    )));
+                }
+            } else if low != "series" {
                 return Err(AllowlistError::BadRequest(format!(
                     "Unsupported TVDB type '{trimmed}' (only 'series' is allowed)"
                 )));
@@ -555,12 +632,18 @@ fn normalize_tvdb_param(
             let ts: i64 = trimmed
                 .parse()
                 .map_err(|_| AllowlistError::BadRequest("Invalid 'since' timestamp".to_string()))?;
-            if ts <= 0 {
+            let min_since = now_unix
+                .saturating_sub(TVDB_UPDATES_MAX_AGE_SECS)
+                .max(TVDB_UPDATES_SINCE_BUCKET_SECS);
+            let max_since = now_unix.saturating_add(TVDB_UPDATES_MAX_FUTURE_SKEW_SECS);
+            if ts < min_since || ts > max_since {
                 return Err(AllowlistError::BadRequest(
-                    "'since' must be a positive unix timestamp".to_string(),
+                    "'since' must be a unix timestamp within the last 90 days".to_string(),
                 ));
             }
-            let bucketed = (ts / TVDB_UPDATES_SINCE_BUCKET_SECS) * TVDB_UPDATES_SINCE_BUCKET_SECS;
+            let clamped = ts.min(now_unix);
+            let bucketed =
+                (clamped / TVDB_UPDATES_SINCE_BUCKET_SECS) * TVDB_UPDATES_SINCE_BUCKET_SECS;
             Ok(Some(bucketed.to_string()))
         }
         "action" => {
@@ -608,18 +691,7 @@ fn normalize_param(key: &str, raw: &str) -> Result<Option<String>, AllowlistErro
                 Ok(Some(tokens.into_iter().collect::<Vec<_>>().join(",")))
             }
         }
-        "language" => {
-            if trimmed.len() > 16
-                || !trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
-            {
-                return Err(AllowlistError::BadRequest(
-                    "Invalid 'language' parameter".to_string(),
-                ));
-            }
-            Ok(Some(trimmed.to_string()))
-        }
+        "language" => Ok(Some(normalize_bcp47_language(trimmed)?)),
         "region" => {
             if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
                 return Err(AllowlistError::BadRequest(
@@ -721,6 +793,47 @@ fn normalize_param(key: &str, raw: &str) -> Result<Option<String>, AllowlistErro
     }
 }
 
+/// Normalizes BCP-47 language tags (e.g. `en-us` -> `en-US`, `zh-hant-tw` -> `zh-Hant-TW`)
+/// so differently-cased tags share a single cache entry.
+fn normalize_bcp47_language(trimmed: &str) -> Result<String, AllowlistError> {
+    if trimmed.len() > 16
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(AllowlistError::BadRequest(
+            "Invalid 'language' parameter".to_string(),
+        ));
+    }
+
+    let mut out = Vec::new();
+    for (idx, part) in trimmed.split('-').enumerate() {
+        if part.is_empty() {
+            return Err(AllowlistError::BadRequest(
+                "Invalid 'language' parameter".to_string(),
+            ));
+        }
+        if idx == 0 {
+            if !part.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(AllowlistError::BadRequest(
+                    "Invalid 'language' parameter".to_string(),
+                ));
+            }
+            out.push(part.to_ascii_lowercase());
+        } else if part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()) {
+            out.push(part.to_ascii_uppercase());
+        } else if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) {
+            let mut chars = part.chars();
+            let first = chars.next().unwrap().to_ascii_uppercase();
+            let rest: String = chars.map(|c| c.to_ascii_lowercase()).collect();
+            out.push(format!("{first}{rest}"));
+        } else {
+            out.push(part.to_ascii_lowercase());
+        }
+    }
+    Ok(out.join("-"))
+}
+
 fn parse_positive_i32(raw: &str, label: &str) -> Result<i32, AllowlistError> {
     let v: i32 = raw
         .parse()
@@ -759,12 +872,25 @@ fn validate_token_id(raw: &str, label: &str) -> Result<(), AllowlistError> {
 
 fn is_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() == 10
+    if !(b.len() == 10
         && b[4] == b'-'
         && b[7] == b'-'
         && b[0..4].iter().all(u8::is_ascii_digit)
         && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let Ok(year) = s[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = s[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = s[8..10].parse::<u32>() else {
+        return false;
+    };
+    (1870..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
 #[cfg(test)]
@@ -775,7 +901,7 @@ mod tests {
     fn canonicalizes_movie_details_and_strips_api_key() {
         let req = canonicalize_tmdb_request(
             "movie/438631",
-            Some("api_key=secret123&language=en-US&append_to_response=credits,external_ids,release_dates&foo=bar"),
+            Some("api_key=secret123&language=en-us&append_to_response=credits,external_ids,release_dates&foo=bar"),
         )
         .unwrap();
 
@@ -796,10 +922,31 @@ mod tests {
         .unwrap();
         let b = canonicalize_tmdb_request(
             "search/movie",
-            Some("include_adult=FALSE&language=en-US&query=dune+part+two"),
+            Some("include_adult=FALSE&language=EN-us&query=dune+part+two"),
         )
         .unwrap();
         assert_eq!(a.cache_key, b.cache_key);
+    }
+
+    #[test]
+    fn strips_unused_tmdb_params_to_avoid_cache_splits() {
+        let t1 = canonicalize_tmdb_request("trending/all/week", Some("language=en-US&page=1"))
+            .unwrap();
+        let t2 = canonicalize_tmdb_request(
+            "trending/all/week",
+            Some("language=en-us&region=US&include_adult=false&page=1"),
+        )
+        .unwrap();
+        assert_eq!(t1.cache_key, t2.cache_key);
+
+        let u1 = canonicalize_tmdb_request("movie/upcoming", Some("language=en-US&region=US"))
+            .unwrap();
+        let u2 = canonicalize_tmdb_request(
+            "movie/upcoming",
+            Some("language=en-US&region=us&include_adult=false"),
+        )
+        .unwrap();
+        assert_eq!(u1.cache_key, u2.cache_key);
     }
 
     #[test]
@@ -816,6 +963,10 @@ mod tests {
             canonicalize_tmdb_request("movie/550", Some("append_to_response=account_states")),
             Err(AllowlistError::BadRequest(_))
         ));
+        assert!(matches!(
+            canonicalize_tmdb_request("discover/movie", Some("release_date.lte=2026-99-99")),
+            Err(AllowlistError::BadRequest(_))
+        ));
     }
 
     #[test]
@@ -827,7 +978,7 @@ mod tests {
             ("tv/1396/season/0", Some("language=en-US")),
             ("collection/10", Some("language=en-US")),
             ("find/tt0137523", Some("external_source=imdb_id&language=en-US")),
-            ("tv/1396/episode_groups", None),
+            ("tv/1396/episode_groups", Some("language=en-US")),
             ("tv/episode_group/5e9f1234", Some("language=en-US")),
             ("person/287", Some("append_to_response=combined_credits,external_ids&language=en-US")),
             ("movie/550/recommendations", Some("language=en-US&page=1")),
@@ -855,9 +1006,12 @@ mod tests {
 
     #[test]
     fn allows_and_canonicalizes_tvdb_v4_endpoints() {
-        let ext = canonicalize_tvdb_request(
+        let now = 1_700_001_000i64;
+
+        let ext = canonicalize_tvdb_request_at(
             "series/81189/extended",
             Some("meta=TRANSLATIONS&short=FALSE&apikey=leak"),
+            now,
         )
         .unwrap();
         assert_eq!(ext.upstream_path, "/series/81189/extended");
@@ -867,48 +1021,128 @@ mod tests {
         );
         assert_eq!(ext.policy, CachePolicy::DETAIL_12H);
 
-        let eps = canonicalize_tvdb_request("series/81189/episodes/DEFAULT/ENG", Some("page=0"))
-            .unwrap();
-        assert_eq!(eps.upstream_path, "/series/81189/episodes/default/eng");
-        assert_eq!(eps.cache_key, "tvdb:/series/81189/episodes/default/eng?page=0");
+        // 4-letter language code (`zhtw`), alternate season types, and missing `page` -> `page=0`.
+        let eps_omitted =
+            canonicalize_tvdb_request_at("series/81189/episodes/ALT_INVALID/zhtw", None, now);
+        assert!(matches!(eps_omitted, Err(AllowlistError::BadRequest(_))));
 
-        let s1 = canonicalize_tvdb_request("search", Some("query=Breaking  Bad&year=2008")).unwrap();
-        let s2 = canonicalize_tvdb_request(
+        let eps_a =
+            canonicalize_tvdb_request_at("series/81189/episodes/ALTERNATE/ZHTW", None, now)
+                .unwrap();
+        let eps_b = canonicalize_tvdb_request_at(
+            "series/81189/episodes/alternate/zhtw",
+            Some("page=0"),
+            now,
+        )
+        .unwrap();
+        assert_eq!(eps_a.upstream_path, "/series/81189/episodes/alternate/zhtw");
+        assert_eq!(eps_a.cache_key, eps_b.cache_key);
+        assert_eq!(eps_a.cache_key, "tvdb:/series/81189/episodes/alternate/zhtw?page=0");
+
+        // Optional episode filters on non-translated episodes endpoint.
+        let eps_filtered = canonicalize_tvdb_request_at(
+            "series/81189/episodes/regional",
+            Some("season=1&episodeNumber=2&airDate=2008-01-20"),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            eps_filtered.cache_key,
+            "tvdb:/series/81189/episodes/regional?airDate=2008-01-20&episodeNumber=2&page=0&season=1"
+        );
+
+        // Search supports `q` alias and `primaryLanguage`.
+        let s1 = canonicalize_tvdb_request_at(
             "search",
-            Some("type=series&year=2008&query=breaking+bad"),
+            Some("q=Breaking  Bad&year=2008&primaryLanguage=ENG"),
+            now,
+        )
+        .unwrap();
+        let s2 = canonicalize_tvdb_request_at(
+            "search",
+            Some("type=series&year=2008&query=breaking+bad&primaryLanguage=eng"),
+            now,
         )
         .unwrap();
         assert_eq!(s1.cache_key, s2.cache_key);
 
-        let rem = canonicalize_tvdb_request("search/remoteid/tt0903747", None).unwrap();
+        let rem = canonicalize_tvdb_request_at("search/remoteid/tt0903747", None, now).unwrap();
         assert_eq!(rem.cache_key, "tvdb:/search/remoteid/tt0903747");
 
-        // Updates bucket `since` to 15-minute intervals.
-        let u1 = canonicalize_tvdb_request("updates", Some("since=1700000100&action=update"))
-            .unwrap();
-        let u2 = canonicalize_tvdb_request("updates", Some("since=1700000899&action=update"))
-            .unwrap();
+        // Updates bucket `since` to 15-minute intervals, default `page=0`, and allow `create` + `episodes`/`seasons`.
+        let u1 = canonicalize_tvdb_request_at(
+            "updates",
+            Some("since=1700000100&action=create&type=episodes"),
+            now,
+        )
+        .unwrap();
+        let u2 = canonicalize_tvdb_request_at(
+            "updates",
+            Some("since=1700000899&action=create&type=episodes&page=0"),
+            now,
+        )
+        .unwrap();
         assert_eq!(u1.cache_key, u2.cache_key);
         assert_eq!(u1.policy, CachePolicy::UPDATES_15M);
 
-        assert!(canonicalize_tvdb_request("languages", None).is_ok());
+        // Slight future clock skew clamps to current bucket; far future or >90d old is rejected.
+        let u_skew =
+            canonicalize_tvdb_request_at("updates", Some("since=1700001500"), now).unwrap();
+        assert_eq!(
+            u_skew.cache_key,
+            "tvdb:/updates?page=0&since=1700001000&type=series"
+        );
+        assert!(matches!(
+            canonicalize_tvdb_request_at("updates", Some("since=1"), now),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tvdb_request_at("updates", Some("since=1600000000"), now),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tvdb_request_at("updates", Some("since=2000000000"), now),
+            Err(AllowlistError::BadRequest(_))
+        ));
+
+        assert!(canonicalize_tvdb_request_at("languages", None, now).is_ok());
 
         // Reject login, movies, non-series search, and unknown paths.
         assert!(matches!(
-            canonicalize_tvdb_request("login", None),
+            canonicalize_tvdb_request_at("login", None, now),
             Err(AllowlistError::NotFound(_))
         ));
         assert!(matches!(
-            canonicalize_tvdb_request("movies/123/extended", None),
+            canonicalize_tvdb_request_at("movies/123/extended", None, now),
             Err(AllowlistError::NotFound(_))
         ));
         assert!(matches!(
-            canonicalize_tvdb_request("search", Some("query=Dune&type=movie")),
+            canonicalize_tvdb_request_at("search", Some("query=Dune&type=movie"), now),
             Err(AllowlistError::BadRequest(_))
         ));
         assert!(matches!(
-            canonicalize_tvdb_request("series/81189/episodes/custom", None),
+            canonicalize_tvdb_request_at("updates", Some("since=1700000100&type=movies"), now),
             Err(AllowlistError::BadRequest(_))
         ));
+        assert!(matches!(
+            canonicalize_tvdb_request_at("series/81189/episodes/custom", None, now),
+            Err(AllowlistError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn cache_control_respects_private_and_stale_modes() {
+        assert_eq!(
+            CachePolicy::DETAIL_24H.cache_control_header(200, false, true),
+            "private, no-store"
+        );
+        assert_eq!(
+            CachePolicy::DETAIL_24H.cache_control_header(200, true, false),
+            "public, max-age=30, s-maxage=30"
+        );
+        assert_eq!(
+            CachePolicy::DETAIL_24H.cache_control_header(404, false, false),
+            "public, max-age=300, s-maxage=21600"
+        );
     }
 }

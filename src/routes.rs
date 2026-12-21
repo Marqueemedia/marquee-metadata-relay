@@ -56,6 +56,7 @@ pub struct AppState {
     pub limiters: Limiters,
     pub singleflight: SharedSingleflight<Arc<CachedEntry>>,
     pub metrics: Arc<Metrics>,
+    pub upstream_timeout: Duration,
     pub trust_cf_header: bool,
     pub relay_auth_token: Option<SecretString>,
     pub metrics_token: Option<SecretString>,
@@ -98,6 +99,7 @@ impl AppState {
             limiters,
             singleflight: Arc::new(Singleflight::new()),
             metrics: Arc::new(Metrics::new()),
+            upstream_timeout: cfg.upstream_timeout,
             trust_cf_header: cfg.trust_cf_header,
             relay_auth_token: cfg.relay_auth_token.clone(),
             metrics_token: cfg.metrics_token.clone(),
@@ -106,6 +108,10 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    // Allow headroom for a single 429 retry (up to 10s backoff) or TVDB login + retry.
+    let request_timeout = (state.upstream_timeout.saturating_mul(2) + Duration::from_secs(12))
+        .max(Duration::from_secs(25));
+
     Router::new()
         .route("/", get(root_info))
         .route("/healthz", get(healthz))
@@ -115,47 +121,66 @@ pub fn build_router(state: AppState) -> Router {
         .layer(CompressionLayer::new())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
-            Duration::from_secs(25),
+            request_timeout,
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-async fn root_info(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({
-        "service": "marquee-metadata-relay",
-        "version": env!("CARGO_PKG_VERSION"),
-        "providers": {
-            "tmdb": state.tmdb_upstream.is_some(),
-            "tvdb": state.tvdb_upstream.is_some(),
-        },
-        "attribution": [
-            "This product uses the TMDB API but is not endorsed or certified by TMDB.",
-            "TV series metadata and artwork provided by TheTVDB (https://thetvdb.com/)."
-        ]
-    }))
+async fn root_info(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        )],
+        Json(json!({
+            "service": "marquee-metadata-relay",
+            "version": env!("CARGO_PKG_VERSION"),
+            "providers": {
+                "tmdb": state.tmdb_upstream.is_some(),
+                "tvdb": state.tvdb_upstream.is_some(),
+            },
+            "attribution": [
+                "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                "TV series metadata and artwork provided by TheTVDB (https://thetvdb.com/)."
+            ]
+        })),
+    )
 }
 
-async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({
-        "ok": true,
-        "service": "marquee-metadata-relay",
-        "version": env!("CARGO_PKG_VERSION"),
-        "tmdb_enabled": state.tmdb_upstream.is_some(),
-        "tvdb_enabled": state.tvdb_upstream.is_some(),
-        "l1_entries": state.cache.l1_entry_count(),
-        "l1_bytes": state.cache.l1_weighted_size(),
-    }))
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        )],
+        Json(json!({
+            "ok": true,
+            "service": "marquee-metadata-relay",
+            "version": env!("CARGO_PKG_VERSION"),
+            "tmdb_enabled": state.tmdb_upstream.is_some(),
+            "tvdb_enabled": state.tvdb_upstream.is_some(),
+            "l1_entries": state.cache.l1_entry_count(),
+            "l1_bytes": state.cache.l1_weighted_size(),
+        })),
+    )
 }
 
 async fn metrics_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<crate::metrics::MetricsSnapshot>, StatusCode> {
+) -> Response<Body> {
     if let Some(ref expected) = state.metrics_token
         && !verify_bearer(&headers, expected)
     {
-        return Err(StatusCode::UNAUTHORIZED);
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            )],
+        )
+            .into_response();
     }
 
     let l2_entries = state.cache.entry_count().await;
@@ -166,7 +191,14 @@ async fn metrics_handler(
         l2_entries,
         l2_bytes,
     );
-    Ok(Json(snap))
+    (
+        [(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        )],
+        Json(snap),
+    )
+        .into_response()
 }
 
 async fn proxy_tmdb(
@@ -216,6 +248,7 @@ async fn proxy_provider(
     let pm = provider.metrics(&state.metrics);
     Metrics::inc(&pm.requests_total);
 
+    let is_private = state.relay_auth_token.is_some();
     if let Some(ref expected) = state.relay_auth_token
         && !verify_bearer(&headers, expected)
     {
@@ -257,6 +290,7 @@ async fn proxy_provider(
         }
     };
 
+    let client_accepts_gzip = accepts_gzip(&headers);
     let now = unix_now();
 
     if let Some(hit) = state.cache.get(&canonical.cache_key, now).await {
@@ -271,13 +305,27 @@ async fn proxy_provider(
                     "HIT-L2"
                 }
             };
-            return build_cached_response(&hit.entry, &canonical, label);
+            return build_cached_response(
+                &hit.entry,
+                &canonical,
+                label,
+                false,
+                is_private,
+                client_accepts_gzip,
+            );
         }
 
         // Stale-while-revalidate: serve stale immediately, trigger one background refresh.
         Metrics::inc(&pm.hits_stale);
         spawn_background_revalidate(state.clone(), provider, canonical.clone());
-        return build_cached_response(&hit.entry, &canonical, "STALE");
+        return build_cached_response(
+            &hit.entry,
+            &canonical,
+            "STALE",
+            true,
+            is_private,
+            client_accepts_gzip,
+        );
     }
 
     // Cache miss — enforce stricter per-IP miss rate limit.
@@ -292,7 +340,7 @@ async fn proxy_provider(
     let canonical_for_work = canonical.clone();
     let (result, coalesced) = state
         .singleflight
-        .work(&canonical.cache_key, || async move {
+        .work(&canonical.cache_key, move || async move {
             fetch_and_store(&state_for_work, provider, &canonical_for_work).await
         })
         .await;
@@ -304,7 +352,14 @@ async fn proxy_provider(
     match result {
         Ok(entry) => {
             let label = if coalesced { "COALESCED" } else { "MISS" };
-            build_cached_response(&entry, &canonical, label)
+            build_cached_response(
+                &entry,
+                &canonical,
+                label,
+                false,
+                is_private,
+                client_accepts_gzip,
+            )
         }
         Err(err) => {
             warn!(
@@ -327,14 +382,14 @@ fn spawn_background_revalidate(
     canonical: CanonicalRequest,
 ) {
     tokio::spawn(async move {
-        if state.singleflight.is_inflight(&canonical.cache_key).await {
+        if state.singleflight.is_inflight(&canonical.cache_key) {
             return;
         }
         let state_inner = state.clone();
         let canonical_inner = canonical.clone();
         let (res, _) = state
             .singleflight
-            .work(&canonical.cache_key, || async move {
+            .work(&canonical.cache_key, move || async move {
                 fetch_and_store(&state_inner, provider, &canonical_inner).await
             })
             .await;
@@ -414,17 +469,29 @@ fn build_cached_response(
     entry: &CachedEntry,
     canonical: &CanonicalRequest,
     cache_status: &'static str,
+    is_stale: bool,
+    is_private: bool,
+    client_accepts_gzip: bool,
 ) -> Response<Body> {
-    let body = match entry.decompress_body() {
-        Ok(b) => b,
-        Err(e) => {
-            warn!(error = %e, "Failed to decompress cached JSON payload");
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Cache decode error");
+    let (body, already_gzipped) = if client_accepts_gzip {
+        // Zero-copy passthrough of cached gzip bytes; CompressionLayer skips responses
+        // that already carry `Content-Encoding`.
+        (entry.body_gzip.clone(), true)
+    } else {
+        match entry.decompress_body() {
+            Ok(b) => (b, false),
+            Err(e) => {
+                warn!(error = %e, "Failed to decompress cached JSON payload");
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Cache decode error");
+            }
         }
     };
 
     let status = StatusCode::from_u16(entry.status_code).unwrap_or(StatusCode::OK);
-    let cache_control = canonical.policy.cache_control_header(entry.status_code);
+    let cache_control =
+        canonical
+            .policy
+            .cache_control_header(entry.status_code, is_stale, is_private);
 
     let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status;
@@ -433,12 +500,50 @@ fn build_cached_response(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    if already_gzipped {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     if let Ok(cc) = HeaderValue::from_str(&cache_control) {
         headers.insert(header::CACHE_CONTROL, cc);
     }
-    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    headers.insert(
+        header::VARY,
+        if is_private {
+            HeaderValue::from_static("Accept-Encoding, Authorization")
+        } else {
+            HeaderValue::from_static("Accept-Encoding")
+        },
+    );
     headers.insert("x-marquee-cache", HeaderValue::from_static(cache_status));
     resp
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    for raw in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(val) = raw.to_str() else {
+            continue;
+        };
+        for item in val.split(',') {
+            let mut parts = item.split(';');
+            let encoding = parts.next().unwrap_or("").trim();
+            if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
+                continue;
+            }
+            let mut q_zero = false;
+            for param in parts {
+                if let Some((k, v)) = param.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                    && v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+                {
+                    q_zero = true;
+                }
+            }
+            if !q_zero {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response<Body> {
@@ -486,4 +591,30 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_accept_encoding_gzip_with_q_values() {
+        let mut h = HeaderMap::new();
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br, gzip"));
+        assert!(accepts_gzip(&h));
+
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0, br;q=1.0"),
+        );
+        assert!(!accepts_gzip(&h));
+
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0.5"),
+        );
+        assert!(accepts_gzip(&h));
+    }
 }

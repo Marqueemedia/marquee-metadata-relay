@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -14,14 +14,16 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 use tracing::{debug, warn};
 
-#[derive(Debug, Clone)]
+const LAST_HIT_TOUCH_INTERVAL_SECS: i64 = 3600;
+
+#[derive(Debug)]
 pub struct CachedEntry {
     pub status_code: u16,
     pub body_gzip: Bytes,
     pub fetched_at: i64,
     pub fresh_until: i64,
     pub stale_until: i64,
-    pub last_hit_at: i64,
+    last_hit_at: AtomicI64,
 }
 
 impl CachedEntry {
@@ -32,7 +34,8 @@ impl CachedEntry {
         fresh_ttl_secs: u64,
         swr_ttl_secs: u64,
     ) -> Result<Self> {
-        let mut encoder = GzEncoder::new(Vec::with_capacity(plain_body.len() / 3), Compression::fast());
+        let mut encoder =
+            GzEncoder::new(Vec::with_capacity(plain_body.len() / 3), Compression::fast());
         encoder.write_all(plain_body)?;
         let compressed = encoder.finish()?;
         let fresh_until = now.saturating_add(fresh_ttl_secs as i64);
@@ -43,8 +46,24 @@ impl CachedEntry {
             fetched_at: now,
             fresh_until,
             stale_until,
-            last_hit_at: now,
+            last_hit_at: AtomicI64::new(now),
         })
+    }
+
+    pub fn last_hit_at(&self) -> i64 {
+        self.last_hit_at.load(Ordering::Relaxed)
+    }
+
+    /// Atomically claims a lazy `last_hit_at` touch if at least `LAST_HIT_TOUCH_INTERVAL_SECS`
+    /// have elapsed since the previous touch.
+    fn try_claim_touch(&self, now: i64) -> bool {
+        let prev = self.last_hit_at.load(Ordering::Relaxed);
+        if now - prev < LAST_HIT_TOUCH_INTERVAL_SECS {
+            return false;
+        }
+        self.last_hit_at
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     pub fn decompress_body(&self) -> Result<Bytes> {
@@ -100,9 +119,8 @@ impl CacheStore {
                 .with_context(|| format!("Failed to create cache directory {}", parent.display()))?;
         }
 
-        let db_url = format!("sqlite://{}", db_path.display());
-        let opts = SqliteConnectOptions::from_str(&db_url)
-            .with_context(|| format!("Invalid SQLite cache path {db_url}"))?
+        let opts = SqliteConnectOptions::new()
+            .filename(db_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
@@ -163,6 +181,7 @@ impl CacheStore {
         // 1. Check L1 RAM cache
         if let Some(entry) = self.l1.get(key).await {
             if entry.is_fresh(now) {
+                self.maybe_touch_last_hit(key, &entry, now);
                 return Some(CacheHit {
                     entry,
                     tier: CacheTier::L1,
@@ -170,6 +189,7 @@ impl CacheStore {
                 });
             }
             if entry.is_usable_stale(now) {
+                self.maybe_touch_last_hit(key, &entry, now);
                 return Some(CacheHit {
                     entry,
                     tier: CacheTier::L1,
@@ -218,32 +238,37 @@ impl CacheStore {
             fetched_at,
             fresh_until,
             stale_until,
-            last_hit_at,
+            last_hit_at: AtomicI64::new(last_hit_at),
         });
 
         let is_stale = !entry.is_fresh(now);
         self.l1.insert(key.to_string(), entry.clone()).await;
-
-        // Lazily touch `last_hit_at` at most once per hour per key to avoid write amplification.
-        if now - last_hit_at >= 3600 {
-            let db = self.db.clone();
-            let key_owned = key.to_string();
-            tokio::spawn(async move {
-                let _ = sqlx::query(
-                    "UPDATE cache_entries SET last_hit_at = ?1 WHERE cache_key = ?2",
-                )
-                .bind(now)
-                .bind(&key_owned)
-                .execute(&db)
-                .await;
-            });
-        }
+        self.maybe_touch_last_hit(key, &entry, now);
 
         Some(CacheHit {
             entry,
             tier: CacheTier::L2,
             is_stale,
         })
+    }
+
+    /// Lazily updates `last_hit_at` in SQLite at most once per hour per key (including hot L1 hits)
+    /// so LRU eviction does not prematurely drop heavily accessed entries.
+    fn maybe_touch_last_hit(&self, key: &str, entry: &CachedEntry, now: i64) {
+        if !entry.try_claim_touch(now) {
+            return;
+        }
+        let db = self.db.clone();
+        let key_owned = key.to_string();
+        tokio::spawn(async move {
+            let _ = sqlx::query(
+                "UPDATE cache_entries SET last_hit_at = ?1 WHERE cache_key = ?2",
+            )
+            .bind(now)
+            .bind(&key_owned)
+            .execute(&db)
+            .await;
+        });
     }
 
     pub async fn put(&self, key: String, entry: Arc<CachedEntry>) {
@@ -269,7 +294,7 @@ impl CacheStore {
         .bind(entry.fetched_at)
         .bind(entry.fresh_until)
         .bind(entry.stale_until)
-        .bind(entry.last_hit_at)
+        .bind(entry.last_hit_at())
         .execute(&self.db)
         .await;
 
@@ -287,10 +312,12 @@ impl CacheStore {
             .await?;
         stats.expired_deleted = expired.rows_affected();
 
-        let mut db_bytes = self.db_size_bytes().await?;
+        // Check live (non-freelist) bytes before evicting so un-vacuumed free pages
+        // never trigger unnecessary over-eviction.
+        let mut live_bytes = self.live_db_bytes().await?;
         let target_bytes = (self.l2_max_bytes as f64 * 0.85) as u64;
 
-        if db_bytes > self.l2_max_bytes {
+        if live_bytes > self.l2_max_bytes {
             // Evict least-recently-used rows in batches of 500.
             for _ in 0..50 {
                 let deleted = sqlx::query(
@@ -310,21 +337,21 @@ impl CacheStore {
                 if n == 0 {
                     break;
                 }
-                let _ = sqlx::query("PRAGMA incremental_vacuum(200)")
-                    .execute(&self.db)
-                    .await;
-                db_bytes = self.db_size_bytes().await?;
-                if db_bytes <= target_bytes {
+                live_bytes = self.live_db_bytes().await?;
+                if live_bytes <= target_bytes {
                     break;
                 }
             }
-        } else if stats.expired_deleted > 0 {
-            let _ = sqlx::query("PRAGMA incremental_vacuum(200)")
-                .execute(&self.db)
-                .await;
-            db_bytes = self.db_size_bytes().await?;
         }
 
+        // Reclaim all accumulated free pages once deletions finish.
+        if stats.expired_deleted > 0 || stats.lru_deleted > 0 {
+            let _ = sqlx::query("PRAGMA incremental_vacuum")
+                .execute(&self.db)
+                .await;
+        }
+
+        let db_bytes = self.db_size_bytes().await?;
         stats.db_size_bytes = db_bytes;
         debug!(
             expired_deleted = stats.expired_deleted,
@@ -333,6 +360,20 @@ impl CacheStore {
             "Completed L2 cache prune"
         );
         Ok(stats)
+    }
+
+    async fn live_db_bytes(&self) -> Result<u64> {
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&self.db)
+            .await?;
+        let freelist_count: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&self.db)
+            .await?;
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&self.db)
+            .await?;
+        let used_pages = page_count.saturating_sub(freelist_count).max(0) as u64;
+        Ok(used_pages.saturating_mul(page_size.max(0) as u64))
     }
 
     pub async fn db_size_bytes(&self) -> Result<u64> {
@@ -367,4 +408,40 @@ pub fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn l1_hit_lazily_touches_sqlite_last_hit_at() {
+        let dir = TempDir::new().unwrap();
+        let store = CacheStore::open(&dir.path().join("cache.db"), 4 * 1024 * 1024, 16 * 1024 * 1024)
+            .await
+            .unwrap();
+
+        let base_ts = 1_700_000_000i64;
+        let entry = Arc::new(
+            CachedEntry::from_plain_json(200, br#"{"ok":true}"#, base_ts, 86400, 86400).unwrap(),
+        );
+        store.put("/configuration".to_string(), entry).await;
+
+        // Hit L1 more than 1 hour later -> should asynchronously touch last_hit_at in SQLite.
+        let later_ts = base_ts + 4000;
+        let hit = store.get("/configuration", later_ts).await.unwrap();
+        assert_eq!(hit.tier, CacheTier::L1);
+        assert_eq!(hit.entry.last_hit_at(), later_ts);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stored_ts: i64 = sqlx::query_scalar(
+            "SELECT last_hit_at FROM cache_entries WHERE cache_key = '/configuration'",
+        )
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+        assert_eq!(stored_ts, later_ts);
+    }
 }

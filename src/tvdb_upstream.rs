@@ -10,7 +10,10 @@ use tracing::{debug, warn};
 
 use crate::allowlist::CanonicalRequest;
 use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
-use crate::upstream::{UpstreamResponse, read_bounded_bytes};
+use crate::upstream::{
+    UpstreamResponse, format_snippet, read_bounded_bytes, read_error_snippet,
+    validate_json_response,
+};
 
 /// Proactively refresh TVDB v4 JWTs after 24 days (TVDB tokens are valid ~30 days).
 const TVDB_JWT_PROACTIVE_TTL: Duration = Duration::from_secs(24 * 24 * 3600);
@@ -58,7 +61,10 @@ impl TvdbUpstreamClient {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(timeout)
-            .user_agent(format!("marquee-metadata-relay/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!(
+                "marquee-metadata-relay/{}",
+                env!("CARGO_PKG_VERSION")
+            ))
             .build()
             .context("Failed to build reqwest rustls client for TVDB")?;
 
@@ -98,6 +104,7 @@ impl TvdbUpstreamClient {
             .http
             .post(&url)
             .timeout(TVDB_LOGIN_TIMEOUT)
+            .header(header::ACCEPT, "application/json")
             .header(header::CONTENT_TYPE, "application/json")
             .body(body_bytes)
             .send()
@@ -106,7 +113,12 @@ impl TvdbUpstreamClient {
 
         let status = resp.status();
         if !status.is_success() {
-            bail!("Upstream TVDB v4 /login returned HTTP {}", status.as_u16());
+            let snippet = read_error_snippet(resp).await;
+            bail!(
+                "Upstream TVDB v4 /login returned HTTP {}{}",
+                status.as_u16(),
+                format_snippet(&snippet)
+            );
         }
 
         let bytes = read_bounded_bytes(resp, TVDB_LOGIN_MAX_BYTES).await?;
@@ -160,6 +172,7 @@ impl TvdbUpstreamClient {
             let mut builder = self
                 .http
                 .get(&url)
+                .header(header::ACCEPT, "application/json")
                 .bearer_auth(&token)
                 .timeout(self.timeout);
             if !req.query_pairs.is_empty() {
@@ -202,10 +215,22 @@ impl TvdbUpstreamClient {
             }
 
             if status != StatusCode::OK && status != StatusCode::NOT_FOUND {
-                bail!("Upstream TVDB returned HTTP {}", status.as_u16());
+                let snippet = read_error_snippet(resp).await;
+                bail!(
+                    "Upstream TVDB returned HTTP {}{}",
+                    status.as_u16(),
+                    format_snippet(&snippet)
+                );
             }
 
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let body = read_bounded_bytes(resp, DEFAULT_MAX_UPSTREAM_BYTES).await?;
+            validate_json_response("TVDB", status, content_type.as_deref(), &body)?;
+
             return Ok(UpstreamResponse {
                 status_code: status.as_u16(),
                 body,

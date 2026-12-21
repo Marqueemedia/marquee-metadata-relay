@@ -2,12 +2,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 use tracing::warn;
 
 use crate::allowlist::CanonicalRequest;
 use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
+
+const ERROR_SNIPPET_MAX_BYTES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct UpstreamResponse {
@@ -64,7 +66,11 @@ impl UpstreamClient {
         let url = format!("{}{}", self.base_url, req.upstream_path);
 
         for attempt in 0..2 {
-            let mut builder = self.http.get(&url).timeout(self.timeout);
+            let mut builder = self
+                .http
+                .get(&url)
+                .header(header::ACCEPT, "application/json")
+                .timeout(self.timeout);
             if self.is_v4_bearer() {
                 builder = builder.bearer_auth(self.normalized_token());
             } else {
@@ -99,10 +105,22 @@ impl UpstreamClient {
             }
 
             if status != StatusCode::OK && status != StatusCode::NOT_FOUND {
-                bail!("Upstream TMDB returned HTTP {}", status.as_u16());
+                let snippet = read_error_snippet(resp).await;
+                bail!(
+                    "Upstream TMDB returned HTTP {}{}",
+                    status.as_u16(),
+                    format_snippet(&snippet)
+                );
             }
 
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let body = read_bounded_bytes(resp, DEFAULT_MAX_UPSTREAM_BYTES).await?;
+            validate_json_response("TMDB", status, content_type.as_deref(), &body)?;
+
             return Ok(UpstreamResponse {
                 status_code: status.as_u16(),
                 body,
@@ -128,4 +146,58 @@ pub(crate) async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: u
         buf.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(buf))
+}
+
+/// Ensures we never cache a stray HTML WAF/challenge/proxy page as a valid metadata JSON response.
+pub(crate) fn validate_json_response(
+    provider: &str,
+    status: StatusCode,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<()> {
+    let ct_is_json = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+    let first_non_ws = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+    let looks_like_json = matches!(first_non_ws, Some(b'{' | b'['));
+
+    if status == StatusCode::OK {
+        if !looks_like_json || (content_type.is_some() && !ct_is_json) {
+            bail!(
+                "Upstream {provider} returned non-JSON 200 payload (content-type: {})",
+                content_type.unwrap_or("missing")
+            );
+        }
+    } else if status == StatusCode::NOT_FOUND && content_type.is_some() && !ct_is_json && !looks_like_json {
+        bail!(
+            "Upstream {provider} returned non-JSON 404 payload (content-type: {})",
+            content_type.unwrap_or("missing")
+        );
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn read_error_snippet(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::with_capacity(ERROR_SNIPPET_MAX_BYTES);
+    while buf.len() < ERROR_SNIPPET_MAX_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = ERROR_SNIPPET_MAX_BYTES - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf)
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn format_snippet(snippet: &str) -> String {
+    if snippet.is_empty() {
+        String::new()
+    } else {
+        format!(": {snippet}")
+    }
 }
