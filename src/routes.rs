@@ -15,18 +15,44 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, warn};
 
-use crate::allowlist::{AllowlistError, CanonicalRequest, canonicalize_tmdb_request};
+use crate::allowlist::{
+    AllowlistError, CanonicalRequest, canonicalize_tmdb_request, canonicalize_tvdb_request,
+};
 use crate::cache::{CacheStore, CacheTier, CachedEntry, unix_now};
 use crate::config::Config;
 use crate::limiter::{Limiters, extract_client_ip};
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, ProviderMetrics};
 use crate::singleflight::{SharedSingleflight, Singleflight};
+use crate::tvdb_upstream::TvdbUpstreamClient;
 use crate::upstream::UpstreamClient;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    Tmdb,
+    Tvdb,
+}
+
+impl ProviderKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tmdb => "TMDB",
+            Self::Tvdb => "TVDB",
+        }
+    }
+
+    fn metrics(self, metrics: &Metrics) -> &ProviderMetrics {
+        match self {
+            Self::Tmdb => &metrics.tmdb,
+            Self::Tvdb => &metrics.tvdb,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub cache: CacheStore,
-    pub upstream: UpstreamClient,
+    pub tmdb_upstream: Option<UpstreamClient>,
+    pub tvdb_upstream: Option<TvdbUpstreamClient>,
     pub limiters: Limiters,
     pub singleflight: SharedSingleflight<Arc<CachedEntry>>,
     pub metrics: Arc<Metrics>,
@@ -38,14 +64,28 @@ pub struct AppState {
 impl AppState {
     pub async fn from_config(cfg: &Config) -> anyhow::Result<Self> {
         let cache = CacheStore::open(&cfg.cache_db_path, cfg.l1_max_bytes, cfg.l2_max_bytes).await?;
-        let upstream = UpstreamClient::new(
-            cfg.upstream_base_url.clone(),
-            cfg.tmdb_api_token.clone(),
-            cfg.upstream_timeout,
-        )?;
+        let tmdb_upstream = match &cfg.tmdb_api_token {
+            Some(tok) => Some(UpstreamClient::new(
+                cfg.upstream_base_url.clone(),
+                tok.clone(),
+                cfg.upstream_timeout,
+            )?),
+            None => None,
+        };
+        let tvdb_upstream = match &cfg.tvdb_api_key {
+            Some(key) => Some(TvdbUpstreamClient::new(
+                cfg.tvdb_upstream_base_url.clone(),
+                key.clone(),
+                cfg.tvdb_pin.clone(),
+                cfg.upstream_timeout,
+            )?),
+            None => None,
+        };
         let limiters = Limiters::new(
             cfg.upstream_rps,
             cfg.upstream_burst,
+            cfg.tvdb_upstream_rps,
+            cfg.tvdb_upstream_burst,
             cfg.ip_hit_rps,
             cfg.ip_hit_burst,
             cfg.ip_miss_rps,
@@ -53,7 +93,8 @@ impl AppState {
         );
         Ok(Self {
             cache,
-            upstream,
+            tmdb_upstream,
+            tvdb_upstream,
             limiters,
             singleflight: Arc::new(Singleflight::new()),
             metrics: Arc::new(Metrics::new()),
@@ -70,6 +111,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_handler))
         .route("/3/{*path}", get(proxy_tmdb))
+        .route("/v4/{*path}", get(proxy_tvdb))
         .layer(CompressionLayer::new())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
@@ -79,19 +121,28 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn root_info() -> Json<serde_json::Value> {
+async fn root_info(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
-        "service": "marquee-tmdb-relay",
+        "service": "marquee-metadata-relay",
         "version": env!("CARGO_PKG_VERSION"),
-        "attribution": "This product uses the TMDB API but is not endorsed or certified by TMDB."
+        "providers": {
+            "tmdb": state.tmdb_upstream.is_some(),
+            "tvdb": state.tvdb_upstream.is_some(),
+        },
+        "attribution": [
+            "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+            "TV series metadata and artwork provided by TheTVDB (https://thetvdb.com/)."
+        ]
     }))
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "ok": true,
-        "service": "marquee-tmdb-relay",
+        "service": "marquee-metadata-relay",
         "version": env!("CARGO_PKG_VERSION"),
+        "tmdb_enabled": state.tmdb_upstream.is_some(),
+        "tvdb_enabled": state.tvdb_upstream.is_some(),
         "l1_entries": state.cache.l1_entry_count(),
         "l1_bytes": state.cache.l1_weighted_size(),
     }))
@@ -125,29 +176,83 @@ async fn proxy_tmdb(
     Path(raw_path): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Response<Body> {
-    Metrics::inc(&state.metrics.requests_total);
+    proxy_provider(
+        state,
+        ProviderKind::Tmdb,
+        peer,
+        headers,
+        raw_path,
+        raw_query,
+    )
+    .await
+}
+
+async fn proxy_tvdb(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Path(raw_path): Path<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Response<Body> {
+    proxy_provider(
+        state,
+        ProviderKind::Tvdb,
+        peer,
+        headers,
+        raw_path,
+        raw_query,
+    )
+    .await
+}
+
+async fn proxy_provider(
+    state: AppState,
+    provider: ProviderKind,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    raw_path: String,
+    raw_query: Option<String>,
+) -> Response<Body> {
+    let pm = provider.metrics(&state.metrics);
+    Metrics::inc(&pm.requests_total);
 
     if let Some(ref expected) = state.relay_auth_token
         && !verify_bearer(&headers, expected)
     {
-        Metrics::inc(&state.metrics.rejected_unauthorized);
+        Metrics::inc(&pm.rejected_unauthorized);
         return json_error(StatusCode::UNAUTHORIZED, "Invalid or missing relay token");
+    }
+
+    let enabled = match provider {
+        ProviderKind::Tmdb => state.tmdb_upstream.is_some(),
+        ProviderKind::Tvdb => state.tvdb_upstream.is_some(),
+    };
+    if !enabled {
+        Metrics::inc(&pm.rejected_unavailable);
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{} relay is not configured on this instance", provider.label()),
+        );
     }
 
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(c)| c.0), state.trust_cf_header);
     if !state.limiters.check_ip_hit(client_ip) {
-        Metrics::inc(&state.metrics.rate_limited_hit);
+        Metrics::inc(&pm.rate_limited_hit);
         return rate_limited_response(1);
     }
 
-    let canonical = match canonicalize_tmdb_request(&raw_path, raw_query.as_deref()) {
+    let canonical_res = match provider {
+        ProviderKind::Tmdb => canonicalize_tmdb_request(&raw_path, raw_query.as_deref()),
+        ProviderKind::Tvdb => canonicalize_tvdb_request(&raw_path, raw_query.as_deref()),
+    };
+    let canonical = match canonical_res {
         Ok(c) => c,
         Err(AllowlistError::NotFound(msg)) => {
-            Metrics::inc(&state.metrics.rejected_not_found);
+            Metrics::inc(&pm.rejected_not_found);
             return json_error(StatusCode::NOT_FOUND, msg);
         }
         Err(AllowlistError::BadRequest(msg)) => {
-            Metrics::inc(&state.metrics.rejected_bad_request);
+            Metrics::inc(&pm.rejected_bad_request);
             return json_error(StatusCode::BAD_REQUEST, &msg);
         }
     };
@@ -158,11 +263,11 @@ async fn proxy_tmdb(
         if !hit.is_stale {
             let label = match hit.tier {
                 CacheTier::L1 => {
-                    Metrics::inc(&state.metrics.hits_l1);
+                    Metrics::inc(&pm.hits_l1);
                     "HIT-L1"
                 }
                 CacheTier::L2 => {
-                    Metrics::inc(&state.metrics.hits_l2);
+                    Metrics::inc(&pm.hits_l2);
                     "HIT-L2"
                 }
             };
@@ -170,30 +275,30 @@ async fn proxy_tmdb(
         }
 
         // Stale-while-revalidate: serve stale immediately, trigger one background refresh.
-        Metrics::inc(&state.metrics.hits_stale);
-        spawn_background_revalidate(state.clone(), canonical.clone());
+        Metrics::inc(&pm.hits_stale);
+        spawn_background_revalidate(state.clone(), provider, canonical.clone());
         return build_cached_response(&hit.entry, &canonical, "STALE");
     }
 
     // Cache miss — enforce stricter per-IP miss rate limit.
     if !state.limiters.check_ip_miss(client_ip) {
-        Metrics::inc(&state.metrics.rate_limited_miss);
+        Metrics::inc(&pm.rate_limited_miss);
         return rate_limited_response(2);
     }
 
-    Metrics::inc(&state.metrics.misses);
+    Metrics::inc(&pm.misses);
 
     let state_for_work = state.clone();
     let canonical_for_work = canonical.clone();
     let (result, coalesced) = state
         .singleflight
         .work(&canonical.cache_key, || async move {
-            fetch_and_store(&state_for_work, &canonical_for_work).await
+            fetch_and_store(&state_for_work, provider, &canonical_for_work).await
         })
         .await;
 
     if coalesced {
-        Metrics::inc(&state.metrics.singleflight_coalesced);
+        Metrics::inc(&pm.singleflight_coalesced);
     }
 
     match result {
@@ -202,13 +307,25 @@ async fn proxy_tmdb(
             build_cached_response(&entry, &canonical, label)
         }
         Err(err) => {
-            warn!(error = %err, cache_key = %canonical.cache_key, "Upstream TMDB fetch failed");
-            json_error(StatusCode::BAD_GATEWAY, "Upstream TMDB request failed")
+            warn!(
+                provider = provider.label(),
+                error = %err,
+                cache_key = %canonical.cache_key,
+                "Upstream fetch failed"
+            );
+            json_error(
+                StatusCode::BAD_GATEWAY,
+                &format!("Upstream {} request failed", provider.label()),
+            )
         }
     }
 }
 
-fn spawn_background_revalidate(state: AppState, canonical: CanonicalRequest) {
+fn spawn_background_revalidate(
+    state: AppState,
+    provider: ProviderKind,
+    canonical: CanonicalRequest,
+) {
     tokio::spawn(async move {
         if state.singleflight.is_inflight(&canonical.cache_key).await {
             return;
@@ -218,27 +335,52 @@ fn spawn_background_revalidate(state: AppState, canonical: CanonicalRequest) {
         let (res, _) = state
             .singleflight
             .work(&canonical.cache_key, || async move {
-                fetch_and_store(&state_inner, &canonical_inner).await
+                fetch_and_store(&state_inner, provider, &canonical_inner).await
             })
             .await;
         match res {
-            Ok(_) => debug!(cache_key = %canonical.cache_key, "Background SWR refresh succeeded"),
-            Err(e) => warn!(error = %e, cache_key = %canonical.cache_key, "Background SWR refresh failed"),
+            Ok(_) => debug!(
+                provider = provider.label(),
+                cache_key = %canonical.cache_key,
+                "Background SWR refresh succeeded"
+            ),
+            Err(e) => warn!(
+                provider = provider.label(),
+                error = %e,
+                cache_key = %canonical.cache_key,
+                "Background SWR refresh failed"
+            ),
         }
     });
 }
 
 async fn fetch_and_store(
     state: &AppState,
+    provider: ProviderKind,
     canonical: &CanonicalRequest,
 ) -> Result<Arc<CachedEntry>, String> {
-    state.limiters.wait_upstream().await;
-    Metrics::inc(&state.metrics.upstream_requests);
+    let pm = provider.metrics(&state.metrics);
+    match provider {
+        ProviderKind::Tmdb => state.limiters.wait_tmdb_upstream().await,
+        ProviderKind::Tvdb => state.limiters.wait_tvdb_upstream().await,
+    }
+    Metrics::inc(&pm.upstream_requests);
 
-    let upstream_resp = match state.upstream.fetch(canonical).await {
+    let upstream_res = match provider {
+        ProviderKind::Tmdb => match &state.tmdb_upstream {
+            Some(client) => client.fetch(canonical).await,
+            None => Err(anyhow::anyhow!("TMDB upstream is not configured")),
+        },
+        ProviderKind::Tvdb => match &state.tvdb_upstream {
+            Some(client) => client.fetch(canonical).await,
+            None => Err(anyhow::anyhow!("TVDB upstream is not configured")),
+        },
+    };
+
+    let upstream_resp = match upstream_res {
         Ok(r) => r,
         Err(e) => {
-            Metrics::inc(&state.metrics.upstream_errors);
+            Metrics::inc(&pm.upstream_errors);
             return Err(e.to_string());
         }
     };

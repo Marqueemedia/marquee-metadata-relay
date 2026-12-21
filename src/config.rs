@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use secrecy::SecretString;
 
 pub const DEFAULT_TMDB_UPSTREAM_URL: &str = "https://api.themoviedb.org/3";
-pub const DEFAULT_MAX_UPSTREAM_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+pub const DEFAULT_TVDB_UPSTREAM_URL: &str = "https://api4.thetvdb.com/v4";
+pub const DEFAULT_MAX_UPSTREAM_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -14,8 +15,14 @@ pub struct Config {
     pub bind_addr: SocketAddr,
     /// Upstream TMDB v3 base URL (overridable for tests).
     pub upstream_base_url: String,
-    /// TMDB v4 Read Access Token (Bearer) or v3 API key.
-    pub tmdb_api_token: SecretString,
+    /// Optional TMDB v4 Read Access Token (Bearer) or v3 API key.
+    pub tmdb_api_token: Option<SecretString>,
+    /// Upstream TVDB v4 base URL (overridable for tests).
+    pub tvdb_upstream_base_url: String,
+    /// Optional TVDB v4 developer/project API key.
+    pub tvdb_api_key: Option<SecretString>,
+    /// Optional TVDB v4 subscriber PIN.
+    pub tvdb_pin: Option<SecretString>,
     /// SQLite database path for persistent L2 cache.
     pub cache_db_path: PathBuf,
     /// Maximum L1 in-memory cache size in bytes (compressed).
@@ -24,8 +31,12 @@ pub struct Config {
     pub l2_max_bytes: u64,
     /// Global upstream requests per second allowed toward TMDB.
     pub upstream_rps: u32,
-    /// Global upstream burst capacity.
+    /// Global upstream burst capacity toward TMDB.
     pub upstream_burst: u32,
+    /// Global upstream requests per second allowed toward TVDB.
+    pub tvdb_upstream_rps: u32,
+    /// Global upstream burst capacity toward TVDB.
+    pub tvdb_upstream_burst: u32,
     /// Per-IP rate limit for cache hits (req/sec).
     pub ip_hit_rps: u32,
     /// Per-IP burst for cache hits.
@@ -38,7 +49,7 @@ pub struct Config {
     pub upstream_timeout: Duration,
     /// Whether to trust `CF-Connecting-IP` / `X-Forwarded-For` headers (behind Cloudflare/reverse proxy).
     pub trust_cf_header: bool,
-    /// Optional shared bearer token to restrict `/3/*` to private self-hosted clients.
+    /// Optional shared bearer token to restrict `/3/*` and `/v4/*` to private self-hosted clients.
     pub relay_auth_token: Option<SecretString>,
     /// Optional bearer token protecting `/metrics` (if unset, `/metrics` is open on the bind interface).
     pub metrics_token: Option<SecretString>,
@@ -57,12 +68,18 @@ impl Config {
         let upstream_base_url = env_or("TMDB_UPSTREAM_URL", DEFAULT_TMDB_UPSTREAM_URL)
             .trim_end_matches('/')
             .to_string();
+        let tmdb_api_token = opt_secret_env("TMDB_API_TOKEN");
 
-        let raw_token = std::env::var("TMDB_API_TOKEN")
-            .context("TMDB_API_TOKEN environment variable is required")?;
-        let trimmed_token = raw_token.trim().to_string();
-        if trimmed_token.is_empty() {
-            bail!("TMDB_API_TOKEN must not be empty");
+        let tvdb_upstream_base_url = env_or("TVDB_UPSTREAM_URL", DEFAULT_TVDB_UPSTREAM_URL)
+            .trim_end_matches('/')
+            .to_string();
+        let tvdb_api_key = opt_secret_env("TVDB_API_KEY");
+        let tvdb_pin = opt_secret_env("TVDB_PIN");
+
+        if tmdb_api_token.is_none() && tvdb_api_key.is_none() {
+            bail!(
+                "At least one upstream credential is required: set TMDB_API_TOKEN and/or TVDB_API_KEY"
+            );
         }
 
         let cache_db_path = PathBuf::from(env_or("CACHE_DB_PATH", "/data/cache.db"));
@@ -70,6 +87,8 @@ impl Config {
         let l2_max_bytes = parse_env("CACHE_MAX_BYTES", 2 * 1024 * 1024 * 1024)?;
         let upstream_rps = parse_env("UPSTREAM_RPS", 35)?;
         let upstream_burst = parse_env("UPSTREAM_BURST", 40)?;
+        let tvdb_upstream_rps = parse_env("TVDB_UPSTREAM_RPS", 15)?;
+        let tvdb_upstream_burst = parse_env("TVDB_UPSTREAM_BURST", 20)?;
         let ip_hit_rps = parse_env("IP_HIT_RPS", 60)?;
         let ip_hit_burst = parse_env("IP_HIT_BURST", 120)?;
         let ip_miss_rps = parse_env("IP_MISS_RPS", 8)?;
@@ -85,12 +104,17 @@ impl Config {
         Ok(Self {
             bind_addr,
             upstream_base_url,
-            tmdb_api_token: SecretString::from(trimmed_token),
+            tmdb_api_token,
+            tvdb_upstream_base_url,
+            tvdb_api_key,
+            tvdb_pin,
             cache_db_path,
             l1_max_bytes,
             l2_max_bytes,
             upstream_rps: upstream_rps.max(1),
             upstream_burst: upstream_burst.max(1),
+            tvdb_upstream_rps: tvdb_upstream_rps.max(1),
+            tvdb_upstream_burst: tvdb_upstream_burst.max(1),
             ip_hit_rps: ip_hit_rps.max(1),
             ip_hit_burst: ip_hit_burst.max(1),
             ip_miss_rps: ip_miss_rps.max(1),

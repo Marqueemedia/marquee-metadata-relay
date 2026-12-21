@@ -1,0 +1,217 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use reqwest::{Client, StatusCode, header};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use tokio::sync::{Mutex, RwLock};
+use tracing::{debug, warn};
+
+use crate::allowlist::CanonicalRequest;
+use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
+use crate::upstream::{UpstreamResponse, read_bounded_bytes};
+
+/// Proactively refresh TVDB v4 JWTs after 24 days (TVDB tokens are valid ~30 days).
+const TVDB_JWT_PROACTIVE_TTL: Duration = Duration::from_secs(24 * 24 * 3600);
+const TVDB_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+const TVDB_LOGIN_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct CachedJwt {
+    token: SecretString,
+    expires_at: Instant,
+}
+
+#[derive(Deserialize)]
+struct TvdbLoginResponse {
+    data: Option<TvdbLoginData>,
+}
+
+#[derive(Deserialize)]
+struct TvdbLoginData {
+    token: Option<String>,
+}
+
+/// Hardened upstream TVDB v4 client that manages `POST /login` JWT auth internally
+/// with singleflight login deduplication, compare-and-invalidate 401 refresh, and 429 retry.
+#[derive(Clone)]
+pub struct TvdbUpstreamClient {
+    http: Client,
+    base_url: String,
+    api_key: SecretString,
+    pin: Option<SecretString>,
+    timeout: Duration,
+    jwt_cache: Arc<RwLock<Option<CachedJwt>>>,
+    login_lock: Arc<Mutex<()>>,
+}
+
+impl TvdbUpstreamClient {
+    pub fn new(
+        base_url: String,
+        api_key: SecretString,
+        pin: Option<SecretString>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let http = Client::builder()
+            .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(timeout)
+            .user_agent(format!("marquee-metadata-relay/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("Failed to build reqwest rustls client for TVDB")?;
+
+        Ok(Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            pin: pin.filter(|p| !p.expose_secret().trim().is_empty()),
+            timeout,
+            jwt_cache: Arc::new(RwLock::new(None)),
+            login_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    async fn cached_valid_token(&self) -> Option<String> {
+        let guard = self.jwt_cache.read().await;
+        guard
+            .as_ref()
+            .filter(|c| Instant::now() < c.expires_at)
+            .map(|c| c.token.expose_secret().to_string())
+    }
+
+    async fn login_locked(&self) -> Result<String> {
+        let url = format!("{}/login", self.base_url);
+        let key = self.api_key.expose_secret().trim();
+        let payload = match &self.pin {
+            Some(pin) => serde_json::json!({
+                "apikey": key,
+                "pin": pin.expose_secret().trim(),
+            }),
+            None => serde_json::json!({ "apikey": key }),
+        };
+        let body_bytes =
+            serde_json::to_vec(&payload).context("Failed serializing TVDB login body")?;
+
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(TVDB_LOGIN_TIMEOUT)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body_bytes)
+            .send()
+            .await
+            .context("Upstream TVDB v4 login request failed")?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("Upstream TVDB v4 /login returned HTTP {}", status.as_u16());
+        }
+
+        let bytes = read_bounded_bytes(resp, TVDB_LOGIN_MAX_BYTES).await?;
+        let parsed: TvdbLoginResponse =
+            serde_json::from_slice(&bytes).context("Invalid TVDB v4 /login JSON")?;
+        let token = parsed
+            .data
+            .and_then(|d| d.token)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .context("TVDB v4 /login succeeded without returning a JWT token")?;
+
+        let mut guard = self.jwt_cache.write().await;
+        *guard = Some(CachedJwt {
+            token: SecretString::from(token.clone()),
+            expires_at: Instant::now() + TVDB_JWT_PROACTIVE_TTL,
+        });
+        debug!("Refreshed upstream TVDB v4 JWT session");
+        Ok(token)
+    }
+
+    async fn token(&self) -> Result<String> {
+        if let Some(tok) = self.cached_valid_token().await {
+            return Ok(tok);
+        }
+        let _guard = self.login_lock.lock().await;
+        if let Some(tok) = self.cached_valid_token().await {
+            return Ok(tok);
+        }
+        self.login_locked().await
+    }
+
+    async fn invalidate_token_if_matches(&self, expected: &str) {
+        let _guard = self.login_lock.lock().await;
+        let mut cache = self.jwt_cache.write().await;
+        if cache
+            .as_ref()
+            .is_some_and(|c| c.token.expose_secret() == expected)
+        {
+            *cache = None;
+        }
+    }
+
+    pub async fn fetch(&self, req: &CanonicalRequest) -> Result<UpstreamResponse> {
+        let url = format!("{}{}", self.base_url, req.upstream_path);
+        let mut refreshed_auth = false;
+        let mut retried_rate_limit = false;
+
+        for _ in 0..3 {
+            let token = self.token().await?;
+            let mut builder = self
+                .http
+                .get(&url)
+                .bearer_auth(&token)
+                .timeout(self.timeout);
+            if !req.query_pairs.is_empty() {
+                builder = builder.query(&req.query_pairs);
+            }
+
+            let resp = builder
+                .send()
+                .await
+                .with_context(|| format!("Upstream TVDB request failed for {}", req.upstream_path))?;
+
+            let status = resp.status();
+
+            if status == StatusCode::UNAUTHORIZED && !refreshed_auth {
+                refreshed_auth = true;
+                warn!(
+                    path = %req.upstream_path,
+                    "Upstream TVDB returned 401; invalidating cached JWT and retrying once"
+                );
+                self.invalidate_token_if_matches(&token).await;
+                continue;
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS && !retried_rate_limit {
+                retried_rate_limit = true;
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(2)
+                    .clamp(1, 10);
+                warn!(
+                    path = %req.upstream_path,
+                    retry_after_secs = retry_after,
+                    "Upstream TVDB returned 429; retrying once"
+                );
+                tokio::time::sleep(Duration::from_secs(retry_after)).await;
+                continue;
+            }
+
+            if status != StatusCode::OK && status != StatusCode::NOT_FOUND {
+                bail!("Upstream TVDB returned HTTP {}", status.as_u16());
+            }
+
+            let body = read_bounded_bytes(resp, DEFAULT_MAX_UPSTREAM_BYTES).await?;
+            return Ok(UpstreamResponse {
+                status_code: status.as_u16(),
+                body,
+            });
+        }
+
+        bail!("Upstream TVDB request failed after retries")
+    }
+}

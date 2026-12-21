@@ -8,25 +8,32 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use marquee_tmdb_relay::cache::{CachedEntry, unix_now};
-use marquee_tmdb_relay::config::Config;
-use marquee_tmdb_relay::routes::{AppState, build_router};
+use marquee_metadata_relay::cache::{CachedEntry, unix_now};
+use marquee_metadata_relay::config::Config;
+use marquee_metadata_relay::routes::{AppState, build_router};
 
-fn test_config(upstream_url: String, db_dir: &TempDir) -> Config {
+fn test_config(upstream_url: String, tvdb_url: Option<String>, db_dir: &TempDir) -> Config {
     Config {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         upstream_base_url: upstream_url,
-        tmdb_api_token: SecretString::from(
+        tmdb_api_token: Some(SecretString::from(
             "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ0ZXN0Iiwic3ViIjoidGVzdCJ9.signature_padding_for_v4_bearer",
-        ),
+        )),
+        tvdb_upstream_base_url: tvdb_url
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:1".to_string()),
+        tvdb_api_key: tvdb_url.map(|_| SecretString::from("test-tvdb-dev-key")),
+        tvdb_pin: None,
         cache_db_path: db_dir.path().join("cache.db"),
         l1_max_bytes: 8 * 1024 * 1024,
         l2_max_bytes: 32 * 1024 * 1024,
         upstream_rps: 100,
         upstream_burst: 100,
+        tvdb_upstream_rps: 100,
+        tvdb_upstream_burst: 100,
         ip_hit_rps: 100,
         ip_hit_burst: 100,
         ip_miss_rps: 50,
@@ -82,7 +89,7 @@ async fn caches_l1_and_persists_to_l2_across_restarts() {
         .mount(&mock_server)
         .await;
 
-    let cfg = test_config(mock_server.uri(), &db_dir);
+    let cfg = test_config(mock_server.uri(), None, &db_dir);
     let state = AppState::from_config(&cfg).await.unwrap();
     let app = build_router(state);
 
@@ -135,7 +142,7 @@ async fn coalesces_concurrent_misses_with_singleflight() {
         .mount(&mock_server)
         .await;
 
-    let cfg = test_config(mock_server.uri(), &db_dir);
+    let cfg = test_config(mock_server.uri(), None, &db_dir);
     let state = AppState::from_config(&cfg).await.unwrap();
     let app = build_router(state);
 
@@ -174,7 +181,7 @@ async fn negatively_caches_upstream_404_and_rejects_disallowed_routes() {
         .mount(&mock_server)
         .await;
 
-    let cfg = test_config(mock_server.uri(), &db_dir);
+    let cfg = test_config(mock_server.uri(), None, &db_dir);
     let state = AppState::from_config(&cfg).await.unwrap();
     let app = build_router(state);
 
@@ -190,6 +197,10 @@ async fn negatively_caches_upstream_404_and_rejects_disallowed_routes() {
     let (status, cache_hdr, _) = send_get(&app, "/3/account/1/lists").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(cache_hdr, "");
+
+    // TVDB returns 503 when TVDB_API_KEY is not configured.
+    let (status, _, _) = send_get(&app, "/v4/languages").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -206,7 +217,7 @@ async fn serves_stale_while_revalidating_in_background() {
         .mount(&mock_server)
         .await;
 
-    let cfg = test_config(mock_server.uri(), &db_dir);
+    let cfg = test_config(mock_server.uri(), None, &db_dir);
     let state = AppState::from_config(&cfg).await.unwrap();
 
     // Seed a stale (past fresh_until, before stale_until) entry directly in cache.
@@ -247,7 +258,7 @@ async fn enforces_private_relay_auth_token_when_configured() {
         .mount(&mock_server)
         .await;
 
-    let mut cfg = test_config(mock_server.uri(), &db_dir);
+    let mut cfg = test_config(mock_server.uri(), None, &db_dir);
     cfg.relay_auth_token = Some(SecretString::from("super-secret-relay-token"));
     let state = AppState::from_config(&cfg).await.unwrap();
     let app = build_router(state);
@@ -269,4 +280,165 @@ async fn enforces_private_relay_auth_token_when_configured() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn tvdb_v4_handles_jwt_login_401_refresh_caching_and_bucketed_updates() {
+    let tmdb_mock = MockServer::start().await;
+    let tvdb_mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    // First login returns jwt-1, second login (after 401) returns jwt-2.
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .and(body_partial_json(json!({ "apikey": "test-tvdb-dev-key" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "token": "jwt-1" }
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "token": "jwt-2" }
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    // First call with jwt-1 -> 401 triggers refresh to jwt-2.
+    Mock::given(method("GET"))
+        .and(path("/series/81189/extended"))
+        .and(query_param("meta", "translations"))
+        .and(header("authorization", "Bearer jwt-1"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/series/81189/extended"))
+        .and(query_param("meta", "translations"))
+        .and(header("authorization", "Bearer jwt-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "id": 81189, "name": "Breaking Bad" }
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    // Bucketed /updates: two timestamps within the same 900s bucket hit upstream once.
+    Mock::given(method("GET"))
+        .and(path("/updates"))
+        .and(query_param("since", "1700000100"))
+        .and(query_param("type", "series"))
+        .and(header("authorization", "Bearer jwt-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "entityType": "series", "recordId": 81189, "method": "update", "timeStamp": 1700000200 }]
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    let cfg = test_config(tmdb_mock.uri(), Some(tvdb_mock.uri()), &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    // 1. /healthz reports both providers enabled.
+    let (status, _, health) = send_get(&app, "/healthz").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["tmdb_enabled"], true);
+    assert_eq!(health["tvdb_enabled"], true);
+
+    // 2. First TVDB series fetch logs in, handles 401 refresh, and caches.
+    let (status, cache_hdr, body) =
+        send_get(&app, "/v4/series/81189/extended?meta=translations").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "MISS");
+    assert_eq!(body["data"]["name"], "Breaking Bad");
+
+    // 3. Second TVDB series fetch hits L1 cache (0 upstream calls).
+    let (status, cache_hdr, body) =
+        send_get(&app, "/v4/series/81189/extended?meta=TRANSLATIONS").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "HIT-L1");
+    assert_eq!(body["data"]["name"], "Breaking Bad");
+
+    // 4. Bucketed /updates shares cache across timestamps in the same 15-min bucket.
+    // Note: 1700000100 / 900 * 900 == 1700000100, and 1700000500 / 900 * 900 == 1700000100.
+    let (status, cache_hdr, _) = send_get(&app, "/v4/updates?since=1700000250").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "MISS");
+
+    let (status, cache_hdr, _) = send_get(&app, "/v4/updates?since=1700000899").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_hdr, "HIT-L1");
+
+    // 5. Public /v4/login is strictly rejected.
+    let (status, _, _) = send_get(&app, "/v4/login").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 6. /metrics exposes per-provider TMDB and TVDB breakdowns alongside totals.
+    let (status, _, metrics) = send_get(&app, "/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metrics["providers"]["tmdb"]["requests_total"], 0);
+    assert_eq!(metrics["providers"]["tvdb"]["requests_total"], 5);
+    assert_eq!(metrics["providers"]["tvdb"]["misses"], 2);
+    assert_eq!(metrics["providers"]["tvdb"]["hits_l1"], 2);
+    assert_eq!(metrics["providers"]["tvdb"]["rejected_not_found"], 1);
+    assert_eq!(metrics["providers"]["tvdb"]["upstream_requests"], 2);
+    assert_eq!(metrics["requests_total"], 5);
+}
+
+#[tokio::test]
+#[ignore = "Requires live TVDB_API_KEY env var and internet access"]
+async fn live_tvdb_relay_smoke() {
+    let api_key = std::env::var("TVDB_API_KEY").expect("TVDB_API_KEY must be set");
+    let pin = std::env::var("TVDB_PIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::from);
+    let db_dir = TempDir::new().unwrap();
+    let cfg = Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        upstream_base_url: marquee_metadata_relay::config::DEFAULT_TMDB_UPSTREAM_URL.to_string(),
+        tmdb_api_token: None,
+        tvdb_upstream_base_url: marquee_metadata_relay::config::DEFAULT_TVDB_UPSTREAM_URL.to_string(),
+        tvdb_api_key: Some(SecretString::from(api_key)),
+        tvdb_pin: pin,
+        cache_db_path: db_dir.path().join("cache.db"),
+        l1_max_bytes: 8 * 1024 * 1024,
+        l2_max_bytes: 32 * 1024 * 1024,
+        upstream_rps: 10,
+        upstream_burst: 10,
+        tvdb_upstream_rps: 10,
+        tvdb_upstream_burst: 10,
+        ip_hit_rps: 50,
+        ip_hit_burst: 50,
+        ip_miss_rps: 20,
+        ip_miss_burst: 20,
+        upstream_timeout: Duration::from_secs(15),
+        trust_cf_header: false,
+        relay_auth_token: None,
+        metrics_token: None,
+        prune_interval: Duration::from_secs(60),
+        log_json: false,
+    };
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    let (status, _, langs) = send_get(&app, "/v4/languages").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(langs["data"].is_array());
+
+    let (status, _, ext) = send_get(&app, "/v4/series/81189/extended?meta=translations").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ext["data"]["id"], 81189);
+
+    let (status, _, search) = send_get(&app, "/v4/search?query=Breaking+Bad&type=series").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(search["data"].is_array());
 }

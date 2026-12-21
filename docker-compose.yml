@@ -1,8 +1,8 @@
 services:
-  tmdb-relay:
+  metadata-relay:
     build: .
-    image: ghcr.io/marqueemedia/marquee-tmdb-relay:latest
-    container_name: marquee-tmdb-relay
+    image: ghcr.io/marqueemedia/marquee-metadata-relay:latest
+    container_name: marquee-metadata-relay
     restart: unless-stopped
     env_file:
       - .env
@@ -23,16 +23,16 @@ services:
           memory: 512M
 
   # Optional: Zero-port-exposure Cloudflare Tunnel for Oracle Free Tier VPS.
-  # Set CLOUDFLARE_TUNNEL_TOKEN in .env and point tmdb.marqueemedia.org -> http://tmdb-relay:8080
+  # Set CLOUDFLARE_TUNNEL_TOKEN in .env and point metadata.marqueemedia.org -> http://metadata-relay:8080
   cloudflared:
     image: cloudflare/cloudflared:latest
-    container_name: marquee-tmdb-cloudflared
+    container_name: marquee-metadata-cloudflared
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
     depends_on:
-      tmdb-relay:
+      metadata-relay:
         condition: service_healthy
     profiles:
       - tunnel

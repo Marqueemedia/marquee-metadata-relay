@@ -1,10 +1,10 @@
 [package]
-name = "marquee-tmdb-relay"
+name = "marquee-metadata-relay"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-or-later"
-description = "Caching, rate-limited TMDB v3 metadata proxy relay for Marquee"
+description = "Caching, rate-limited TMDB v3 and TheTVDB v4 metadata proxy relay for Marquee"
 
 [dependencies]
 anyhow = "1"

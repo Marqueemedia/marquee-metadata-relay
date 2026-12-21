@@ -12,26 +12,34 @@ type KeyedIpLimiter = RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultCloc
 
 #[derive(Clone)]
 pub struct Limiters {
-    upstream: Arc<DirectLimiter>,
+    tmdb_upstream: Arc<DirectLimiter>,
+    tvdb_upstream: Arc<DirectLimiter>,
     ip_hit: Arc<KeyedIpLimiter>,
     ip_miss: Arc<KeyedIpLimiter>,
 }
 
 impl Limiters {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        upstream_rps: u32,
-        upstream_burst: u32,
+        tmdb_upstream_rps: u32,
+        tmdb_upstream_burst: u32,
+        tvdb_upstream_rps: u32,
+        tvdb_upstream_burst: u32,
         ip_hit_rps: u32,
         ip_hit_burst: u32,
         ip_miss_rps: u32,
         ip_miss_burst: u32,
     ) -> Self {
-        let upstream_quota = Quota::per_second(nz(upstream_rps)).allow_burst(nz(upstream_burst));
+        let tmdb_quota =
+            Quota::per_second(nz(tmdb_upstream_rps)).allow_burst(nz(tmdb_upstream_burst));
+        let tvdb_quota =
+            Quota::per_second(nz(tvdb_upstream_rps)).allow_burst(nz(tvdb_upstream_burst));
         let hit_quota = Quota::per_second(nz(ip_hit_rps)).allow_burst(nz(ip_hit_burst));
         let miss_quota = Quota::per_second(nz(ip_miss_rps)).allow_burst(nz(ip_miss_burst));
 
         Self {
-            upstream: Arc::new(RateLimiter::direct(upstream_quota)),
+            tmdb_upstream: Arc::new(RateLimiter::direct(tmdb_quota)),
+            tvdb_upstream: Arc::new(RateLimiter::direct(tvdb_quota)),
             ip_hit: Arc::new(RateLimiter::keyed(hit_quota)),
             ip_miss: Arc::new(RateLimiter::keyed(miss_quota)),
         }
@@ -45,8 +53,12 @@ impl Limiters {
         self.ip_miss.check_key(&ip).is_ok()
     }
 
-    pub async fn wait_upstream(&self) {
-        self.upstream.until_ready().await;
+    pub async fn wait_tmdb_upstream(&self) {
+        self.tmdb_upstream.until_ready().await;
+    }
+
+    pub async fn wait_tvdb_upstream(&self) {
+        self.tvdb_upstream.until_ready().await;
     }
 
     /// Prune stale per-IP entries to keep memory bounded.

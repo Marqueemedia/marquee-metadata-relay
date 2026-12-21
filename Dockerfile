@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd --system --uid 1000 --create-home --home-dir /data marquee
 
 WORKDIR /data
-COPY --from=builder /app/target/release/marquee-tmdb-relay /usr/local/bin/marquee-tmdb-relay
+COPY --from=builder /app/target/release/marquee-metadata-relay /usr/local/bin/marquee-metadata-relay
 
 USER marquee
 EXPOSE 8080
@@ -28,4 +28,4 @@ ENV BIND_ADDR=0.0.0.0:8080 \
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
 
-ENTRYPOINT ["/usr/local/bin/marquee-tmdb-relay"]
+ENTRYPOINT ["/usr/local/bin/marquee-metadata-relay"]

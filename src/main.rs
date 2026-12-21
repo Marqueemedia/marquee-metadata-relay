@@ -6,9 +6,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use marquee_tmdb_relay::cache::unix_now;
-use marquee_tmdb_relay::config::Config;
-use marquee_tmdb_relay::routes::{AppState, build_router};
+use marquee_metadata_relay::cache::unix_now;
+use marquee_metadata_relay::config::Config;
+use marquee_metadata_relay::routes::{AppState, build_router};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -46,9 +46,12 @@ async fn main() -> Result<()> {
     info!(
         bind_addr = %cfg.bind_addr,
         cache_db = %cfg.cache_db_path.display(),
-        upstream_rps = cfg.upstream_rps,
+        tmdb_enabled = cfg.tmdb_api_token.is_some(),
+        tvdb_enabled = cfg.tvdb_api_key.is_some(),
+        tmdb_upstream_rps = cfg.upstream_rps,
+        tvdb_upstream_rps = cfg.tvdb_upstream_rps,
         private_mode = cfg.relay_auth_token.is_some(),
-        "marquee-tmdb-relay listening"
+        "marquee-metadata-relay listening"
     );
 
     axum::serve(
@@ -61,13 +64,13 @@ async fn main() -> Result<()> {
 
     cancel.cancel();
     let _ = prune_handle.await;
-    info!("marquee-tmdb-relay shut down cleanly");
+    info!("marquee-metadata-relay shut down cleanly");
     Ok(())
 }
 
 fn init_tracing(json: bool) {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("marquee_tmdb_relay=info,tower_http=info"));
+        .unwrap_or_else(|_| EnvFilter::new("marquee_metadata_relay=info,tower_http=info"));
     if json {
         tracing_subscriber::fmt()
             .with_env_filter(filter)

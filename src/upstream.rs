@@ -31,7 +31,7 @@ impl UpstreamClient {
             .connect_timeout(Duration::from_secs(5))
             .timeout(timeout)
             .user_agent(format!(
-                "marquee-tmdb-relay/{}",
+                "marquee-metadata-relay/{}",
                 env!("CARGO_PKG_VERSION")
             ))
             .build()
@@ -113,7 +113,7 @@ impl UpstreamClient {
     }
 }
 
-async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Bytes> {
+pub(crate) async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Bytes> {
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
     {

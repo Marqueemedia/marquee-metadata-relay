@@ -45,7 +45,7 @@ jobs:
       - uses: docker/metadata-action@v5
         id: meta
         with:
-          images: ghcr.io/marqueemedia/marquee-tmdb-relay
+          images: ghcr.io/marqueemedia/marquee-metadata-relay
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
