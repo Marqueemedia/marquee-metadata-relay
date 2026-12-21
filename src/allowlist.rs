@@ -4,6 +4,9 @@ use url::form_urlencoded;
 
 use crate::cache::unix_now;
 
+/// Bump whenever canonical cache key format changes so old SQLite L2 rows auto-invalidate on startup.
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
+
 /// Caching TTL policy for a matched metadata route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachePolicy {
@@ -61,9 +64,18 @@ impl CachePolicy {
         negative_404_ttl_secs: 300,
     };
 
-    pub fn cache_control_header(&self, status_code: u16, is_stale: bool, is_private: bool) -> String {
+    pub fn cache_control_header(
+        &self,
+        status_code: u16,
+        is_stale: bool,
+        is_stale_if_error: bool,
+        is_private: bool,
+    ) -> String {
         if is_private {
             return "private, no-store".to_string();
+        }
+        if is_stale_if_error {
+            return "public, max-age=60, s-maxage=60".to_string();
         }
         if is_stale {
             return "public, max-age=30, s-maxage=30".to_string();
@@ -99,14 +111,14 @@ pub enum AllowlistError {
     BadRequest(String),
 }
 
-const ALLOWED_APPEND_TOKENS: &[&str] = &[
+const ALLOWED_MOVIE_APPEND_TOKENS: &[&str] = &["credits", "external_ids", "release_dates"];
+const ALLOWED_TV_APPEND_TOKENS: &[&str] = &[
     "aggregate_credits",
-    "combined_credits",
     "content_ratings",
     "credits",
     "external_ids",
-    "release_dates",
 ];
+const ALLOWED_PERSON_APPEND_TOKENS: &[&str] = &["combined_credits", "external_ids"];
 
 const ALLOWED_EXTERNAL_SOURCES: &[&str] = &["imdb_id", "tvdb_id"];
 
@@ -151,143 +163,166 @@ pub fn canonicalize_tmdb_request(
         trimmed.split('/').collect()
     };
 
-    let (upstream_path, allowed_params, policy): (String, &[&str], CachePolicy) =
-        match segments.as_slice() {
-            ["configuration"] => ("/configuration".to_string(), &[], CachePolicy::CONFIGURATION),
-            ["movie", "upcoming"] => (
-                "/movie/upcoming".to_string(),
-                &["language", "region", "page"],
-                CachePolicy::SEARCH_DISCOVER_2H,
-            ),
-            ["movie", id] => {
-                let id = parse_positive_i32(id, "movie id")?;
-                (
-                    format!("/movie/{id}"),
-                    &["append_to_response", "language"],
-                    CachePolicy::DETAIL_24H,
-                )
-            }
-            ["movie", id, "recommendations"] => {
-                let id = parse_positive_i32(id, "movie id")?;
-                (
-                    format!("/movie/{id}/recommendations"),
-                    &["language", "page"],
-                    CachePolicy::DETAIL_24H,
-                )
-            }
-            ["tv", "episode_group", group_id] => {
-                validate_token_id(group_id, "episode group id")?;
-                (
-                    format!("/tv/episode_group/{group_id}"),
-                    &["language"],
-                    CachePolicy::DETAIL_24H,
-                )
-            }
-            ["tv", id] => {
-                let id = parse_positive_i32(id, "tv id")?;
-                (
-                    format!("/tv/{id}"),
-                    &["append_to_response", "language"],
-                    CachePolicy::DETAIL_12H,
-                )
-            }
-            ["tv", id, "season", season] => {
-                let id = parse_positive_i32(id, "tv id")?;
-                let season = parse_non_negative_i32(season, "season number")?;
-                (
-                    format!("/tv/{id}/season/{season}"),
-                    &["language"],
-                    CachePolicy::DETAIL_12H,
-                )
-            }
-            ["tv", id, "episode_groups"] => {
-                let id = parse_positive_i32(id, "tv id")?;
-                (
-                    format!("/tv/{id}/episode_groups"),
-                    &["language"],
-                    CachePolicy::DETAIL_24H,
-                )
-            }
-            ["tv", id, "recommendations"] => {
-                let id = parse_positive_i32(id, "tv id")?;
-                (
-                    format!("/tv/{id}/recommendations"),
-                    &["language", "page"],
-                    CachePolicy::DETAIL_24H,
-                )
-            }
-            ["collection", id] => {
-                let id = parse_positive_i32(id, "collection id")?;
-                (
-                    format!("/collection/{id}"),
-                    &["language"],
-                    CachePolicy::DETAIL_24H,
-                )
-            }
-            ["find", external_id] => {
-                validate_token_id(external_id, "external id")?;
-                (
-                    format!("/find/{external_id}"),
-                    &["external_source", "language"],
-                    CachePolicy::DETAIL_24H,
-                )
-            }
-            ["person", id] => {
-                let id = parse_positive_i32(id, "person id")?;
-                (
-                    format!("/person/{id}"),
-                    &["append_to_response", "language"],
-                    CachePolicy::DETAIL_24H,
-                )
-            }
-            ["search", kind @ ("movie" | "tv" | "multi" | "person")] => {
-                let params: &[&str] = match *kind {
-                    "movie" => &[
-                        "query",
-                        "language",
-                        "include_adult",
-                        "region",
-                        "primary_release_year",
-                        "page",
-                    ],
-                    "tv" => &[
-                        "query",
-                        "language",
-                        "include_adult",
-                        "first_air_date_year",
-                        "page",
-                    ],
-                    "multi" | "person" => &["query", "language", "include_adult", "page"],
-                    _ => unreachable!(),
-                };
-                (
-                    format!("/search/{kind}"),
-                    params,
-                    CachePolicy::SEARCH_DISCOVER_2H,
-                )
-            }
-            ["trending", media @ ("all" | "tv"), "week"] => (
-                format!("/trending/{media}/week"),
+    let (upstream_path, allowed_params, allowed_append, policy): (
+        String,
+        &[&str],
+        &[&str],
+        CachePolicy,
+    ) = match segments.as_slice() {
+        ["configuration"] => (
+            "/configuration".to_string(),
+            &[],
+            &[],
+            CachePolicy::CONFIGURATION,
+        ),
+        ["movie", "upcoming"] => (
+            "/movie/upcoming".to_string(),
+            &["language", "region", "page"],
+            &[],
+            CachePolicy::SEARCH_DISCOVER_2H,
+        ),
+        ["movie", id] => {
+            let id = parse_positive_i32(id, "movie id")?;
+            (
+                format!("/movie/{id}"),
+                &["append_to_response", "language"],
+                ALLOWED_MOVIE_APPEND_TOKENS,
+                CachePolicy::DETAIL_24H,
+            )
+        }
+        ["movie", id, "recommendations"] => {
+            let id = parse_positive_i32(id, "movie id")?;
+            (
+                format!("/movie/{id}/recommendations"),
                 &["language", "page"],
-                CachePolicy::SEARCH_DISCOVER_2H,
-            ),
-            ["discover", "movie"] => (
-                "/discover/movie".to_string(),
-                &[
+                &[],
+                CachePolicy::DETAIL_24H,
+            )
+        }
+        ["tv", "episode_group", group_id] => {
+            validate_token_id(group_id, "episode group id")?;
+            (
+                format!("/tv/episode_group/{group_id}"),
+                &["language"],
+                &[],
+                CachePolicy::DETAIL_24H,
+            )
+        }
+        ["tv", id] => {
+            let id = parse_positive_i32(id, "tv id")?;
+            (
+                format!("/tv/{id}"),
+                &["append_to_response", "language"],
+                ALLOWED_TV_APPEND_TOKENS,
+                CachePolicy::DETAIL_12H,
+            )
+        }
+        ["tv", id, "season", season] => {
+            let id = parse_positive_i32(id, "tv id")?;
+            let season = parse_non_negative_i32(season, "season number")?;
+            (
+                format!("/tv/{id}/season/{season}"),
+                &["language"],
+                &[],
+                CachePolicy::DETAIL_12H,
+            )
+        }
+        ["tv", id, "episode_groups"] => {
+            let id = parse_positive_i32(id, "tv id")?;
+            (
+                format!("/tv/{id}/episode_groups"),
+                &["language"],
+                &[],
+                CachePolicy::DETAIL_24H,
+            )
+        }
+        ["tv", id, "recommendations"] => {
+            let id = parse_positive_i32(id, "tv id")?;
+            (
+                format!("/tv/{id}/recommendations"),
+                &["language", "page"],
+                &[],
+                CachePolicy::DETAIL_24H,
+            )
+        }
+        ["collection", id] => {
+            let id = parse_positive_i32(id, "collection id")?;
+            (
+                format!("/collection/{id}"),
+                &["language"],
+                &[],
+                CachePolicy::DETAIL_24H,
+            )
+        }
+        ["find", external_id] => {
+            validate_token_id(external_id, "external id")?;
+            (
+                format!("/find/{external_id}"),
+                &["external_source", "language"],
+                &[],
+                CachePolicy::DETAIL_24H,
+            )
+        }
+        ["person", id] => {
+            let id = parse_positive_i32(id, "person id")?;
+            (
+                format!("/person/{id}"),
+                &["append_to_response", "language"],
+                ALLOWED_PERSON_APPEND_TOKENS,
+                CachePolicy::DETAIL_24H,
+            )
+        }
+        ["search", kind @ ("movie" | "tv" | "multi" | "person")] => {
+            let params: &[&str] = match *kind {
+                "movie" => &[
+                    "query",
                     "language",
-                    "region",
                     "include_adult",
+                    "region",
+                    "primary_release_year",
                     "page",
-                    "with_release_type",
-                    "release_date.lte",
-                    "release_date.gte",
-                    "sort_by",
-                    "vote_count.gte",
                 ],
+                "tv" => &[
+                    "query",
+                    "language",
+                    "include_adult",
+                    "first_air_date_year",
+                    "page",
+                ],
+                "multi" | "person" => &["query", "language", "include_adult", "page"],
+                _ => unreachable!(),
+            };
+            (
+                format!("/search/{kind}"),
+                params,
+                &[],
                 CachePolicy::SEARCH_DISCOVER_2H,
-            ),
-            _ => return Err(AllowlistError::NotFound("Endpoint not allowed on this relay")),
-        };
+            )
+        }
+        ["trending", media @ ("all" | "tv"), "week"] => (
+            format!("/trending/{media}/week"),
+            &["language", "page"],
+            &[],
+            CachePolicy::SEARCH_DISCOVER_2H,
+        ),
+        ["discover", "movie"] => (
+            "/discover/movie".to_string(),
+            &[
+                "language",
+                "region",
+                "include_adult",
+                "page",
+                "with_release_type",
+                "release_date.lte",
+                "release_date.gte",
+                "sort_by",
+                "vote_count.gte",
+            ],
+            &[],
+            CachePolicy::SEARCH_DISCOVER_2H,
+        ),
+        _ => return Err(AllowlistError::NotFound("Endpoint not allowed on this relay")),
+    };
 
     // Parse and filter query parameters; BTreeMap guarantees deterministic key ordering.
     let mut normalized = BTreeMap::<String, String>::new();
@@ -298,7 +333,7 @@ pub fn canonicalize_tmdb_request(
             if key == "api_key" || !allowed_params.contains(&key) {
                 continue;
             }
-            if let Some(clean_val) = normalize_param(key, v.as_ref())? {
+            if let Some(clean_val) = normalize_param(key, v.as_ref(), allowed_append)? {
                 normalized.insert(key.to_string(), clean_val);
             }
         }
@@ -393,7 +428,15 @@ pub fn canonicalize_tvdb_request_at(
             }
             ["search"] => (
                 "/search".to_string(),
-                &["query", "q", "type", "year", "limit", "offset", "primaryLanguage"],
+                &[
+                    "query",
+                    "q",
+                    "type",
+                    "year",
+                    "limit",
+                    "offset",
+                    "primaryLanguage",
+                ],
                 CachePolicy::SEARCH_DISCOVER_2H,
             ),
             ["search", "remoteid", remote_id] => {
@@ -421,12 +464,16 @@ pub fn canonicalize_tvdb_request_at(
                 continue;
             }
             if key == "q" {
-                if let Some(clean_val) = normalize_tvdb_param(&upstream_path, "query", v.as_ref(), now_unix)? {
+                if let Some(clean_val) =
+                    normalize_tvdb_param(&upstream_path, "query", v.as_ref(), now_unix)?
+                {
                     legacy_q = Some(clean_val);
                 }
                 continue;
             }
-            if let Some(clean_val) = normalize_tvdb_param(&upstream_path, key, v.as_ref(), now_unix)? {
+            if let Some(clean_val) =
+                normalize_tvdb_param(&upstream_path, key, v.as_ref(), now_unix)?
+            {
                 normalized.insert(key.to_string(), clean_val);
             }
         }
@@ -538,7 +585,8 @@ fn normalize_tvdb_param(
         }
         "short" => match trimmed.to_ascii_lowercase().as_str() {
             "true" => Ok(Some("true".to_string())),
-            "false" => Ok(Some("false".to_string())),
+            // `short=false` is TVDB's default; omit so `short=false` and omitted share one cache key.
+            "false" => Ok(None),
             _ => Err(AllowlistError::BadRequest(
                 "Invalid 'short' parameter".to_string(),
             )),
@@ -659,7 +707,11 @@ fn normalize_tvdb_param(
     }
 }
 
-fn normalize_param(key: &str, raw: &str) -> Result<Option<String>, AllowlistError> {
+fn normalize_param(
+    key: &str,
+    raw: &str,
+    allowed_append: &[&str],
+) -> Result<Option<String>, AllowlistError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -678,7 +730,7 @@ fn normalize_param(key: &str, raw: &str) -> Result<Option<String>, AllowlistErro
                 if p.is_empty() {
                     continue;
                 }
-                if !ALLOWED_APPEND_TOKENS.contains(&p) {
+                if !allowed_append.contains(&p) {
                     return Err(AllowlistError::BadRequest(format!(
                         "Unsupported append_to_response token '{p}'"
                     )));
@@ -702,7 +754,8 @@ fn normalize_param(key: &str, raw: &str) -> Result<Option<String>, AllowlistErro
         }
         "include_adult" => match trimmed.to_ascii_lowercase().as_str() {
             "true" => Ok(Some("true".to_string())),
-            "false" => Ok(Some("false".to_string())),
+            // `include_adult=false` is TMDB's default; omit to avoid splitting cache keys.
+            "false" => Ok(None),
             _ => Err(AllowlistError::BadRequest(
                 "Invalid 'include_adult' parameter".to_string(),
             )),
@@ -716,7 +769,12 @@ fn normalize_param(key: &str, raw: &str) -> Result<Option<String>, AllowlistErro
                     "'page' must be between 1 and 100".to_string(),
                 ));
             }
-            Ok(Some(page.to_string()))
+            // `page=1` is TMDB's default; omit so `page=1` and omitted share one cache key.
+            if page == 1 {
+                Ok(None)
+            } else {
+                Ok(Some(page.to_string()))
+            }
         }
         "primary_release_year" | "first_air_date_year" => {
             let year: i32 = trimmed.parse().map_err(|_| {
@@ -914,18 +972,19 @@ mod tests {
     }
 
     #[test]
-    fn canonicalizes_search_query_case_and_whitespace() {
+    fn canonicalizes_defaults_and_search_query_case_and_whitespace() {
         let a = canonicalize_tmdb_request(
             "search/movie",
-            Some("query=Dune%20%20Part%20Two&language=en-US&include_adult=false"),
+            Some("query=Dune%20%20Part%20Two&language=en-US&include_adult=false&page=1"),
         )
         .unwrap();
         let b = canonicalize_tmdb_request(
             "search/movie",
-            Some("include_adult=FALSE&language=EN-us&query=dune+part+two"),
+            Some("language=EN-us&query=dune+part+two"),
         )
         .unwrap();
         assert_eq!(a.cache_key, b.cache_key);
+        assert_eq!(a.cache_key, "/search/movie?language=en-US&query=dune+part+two");
     }
 
     #[test]
@@ -934,7 +993,7 @@ mod tests {
             .unwrap();
         let t2 = canonicalize_tmdb_request(
             "trending/all/week",
-            Some("language=en-us&region=US&include_adult=false&page=1"),
+            Some("language=en-us&region=US&include_adult=false"),
         )
         .unwrap();
         assert_eq!(t1.cache_key, t2.cache_key);
@@ -943,14 +1002,14 @@ mod tests {
             .unwrap();
         let u2 = canonicalize_tmdb_request(
             "movie/upcoming",
-            Some("language=en-US&region=us&include_adult=false"),
+            Some("language=en-US&region=us&include_adult=false&page=1"),
         )
         .unwrap();
         assert_eq!(u1.cache_key, u2.cache_key);
     }
 
     #[test]
-    fn rejects_non_allowlisted_endpoints_and_append_tokens() {
+    fn rejects_non_allowlisted_endpoints_and_cross_resource_append_tokens() {
         assert!(matches!(
             canonicalize_tmdb_request("account/123", None),
             Err(AllowlistError::NotFound(_))
@@ -961,6 +1020,15 @@ mod tests {
         ));
         assert!(matches!(
             canonicalize_tmdb_request("movie/550", Some("append_to_response=account_states")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        // TV-only token rejected on movie route; movie-only token rejected on person route.
+        assert!(matches!(
+            canonicalize_tmdb_request("movie/550", Some("append_to_response=content_ratings")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tmdb_request("person/287", Some("append_to_response=release_dates")),
             Err(AllowlistError::BadRequest(_))
         ));
         assert!(matches!(
@@ -1008,23 +1076,28 @@ mod tests {
     fn allows_and_canonicalizes_tvdb_v4_endpoints() {
         let now = 1_700_001_000i64;
 
+        // `short=false` is TVDB's default and is stripped to match omitted `short`.
         let ext = canonicalize_tvdb_request_at(
             "series/81189/extended",
             Some("meta=TRANSLATIONS&short=FALSE&apikey=leak"),
             now,
         )
         .unwrap();
+        let ext_default = canonicalize_tvdb_request_at(
+            "series/81189/extended",
+            Some("meta=translations"),
+            now,
+        )
+        .unwrap();
         assert_eq!(ext.upstream_path, "/series/81189/extended");
-        assert_eq!(
-            ext.cache_key,
-            "tvdb:/series/81189/extended?meta=translations&short=false"
-        );
+        assert_eq!(ext.cache_key, ext_default.cache_key);
+        assert_eq!(ext.cache_key, "tvdb:/series/81189/extended?meta=translations");
         assert_eq!(ext.policy, CachePolicy::DETAIL_12H);
 
         // 4-letter language code (`zhtw`), alternate season types, and missing `page` -> `page=0`.
-        let eps_omitted =
+        let eps_invalid =
             canonicalize_tvdb_request_at("series/81189/episodes/ALT_INVALID/zhtw", None, now);
-        assert!(matches!(eps_omitted, Err(AllowlistError::BadRequest(_))));
+        assert!(matches!(eps_invalid, Err(AllowlistError::BadRequest(_))));
 
         let eps_a =
             canonicalize_tvdb_request_at("series/81189/episodes/ALTERNATE/ZHTW", None, now)
@@ -1037,9 +1110,11 @@ mod tests {
         .unwrap();
         assert_eq!(eps_a.upstream_path, "/series/81189/episodes/alternate/zhtw");
         assert_eq!(eps_a.cache_key, eps_b.cache_key);
-        assert_eq!(eps_a.cache_key, "tvdb:/series/81189/episodes/alternate/zhtw?page=0");
+        assert_eq!(
+            eps_a.cache_key,
+            "tvdb:/series/81189/episodes/alternate/zhtw?page=0"
+        );
 
-        // Optional episode filters on non-translated episodes endpoint.
         let eps_filtered = canonicalize_tvdb_request_at(
             "series/81189/episodes/regional",
             Some("season=1&episodeNumber=2&airDate=2008-01-20"),
@@ -1051,7 +1126,6 @@ mod tests {
             "tvdb:/series/81189/episodes/regional?airDate=2008-01-20&episodeNumber=2&page=0&season=1"
         );
 
-        // Search supports `q` alias and `primaryLanguage`.
         let s1 = canonicalize_tvdb_request_at(
             "search",
             Some("q=Breaking  Bad&year=2008&primaryLanguage=ENG"),
@@ -1069,7 +1143,6 @@ mod tests {
         let rem = canonicalize_tvdb_request_at("search/remoteid/tt0903747", None, now).unwrap();
         assert_eq!(rem.cache_key, "tvdb:/search/remoteid/tt0903747");
 
-        // Updates bucket `since` to 15-minute intervals, default `page=0`, and allow `create` + `episodes`/`seasons`.
         let u1 = canonicalize_tvdb_request_at(
             "updates",
             Some("since=1700000100&action=create&type=episodes"),
@@ -1085,7 +1158,6 @@ mod tests {
         assert_eq!(u1.cache_key, u2.cache_key);
         assert_eq!(u1.policy, CachePolicy::UPDATES_15M);
 
-        // Slight future clock skew clamps to current bucket; far future or >90d old is rejected.
         let u_skew =
             canonicalize_tvdb_request_at("updates", Some("since=1700001500"), now).unwrap();
         assert_eq!(
@@ -1107,7 +1179,6 @@ mod tests {
 
         assert!(canonicalize_tvdb_request_at("languages", None, now).is_ok());
 
-        // Reject login, movies, non-series search, and unknown paths.
         assert!(matches!(
             canonicalize_tvdb_request_at("login", None, now),
             Err(AllowlistError::NotFound(_))
@@ -1131,17 +1202,21 @@ mod tests {
     }
 
     #[test]
-    fn cache_control_respects_private_and_stale_modes() {
+    fn cache_control_respects_private_stale_and_stale_if_error_modes() {
         assert_eq!(
-            CachePolicy::DETAIL_24H.cache_control_header(200, false, true),
+            CachePolicy::DETAIL_24H.cache_control_header(200, false, false, true),
             "private, no-store"
         );
         assert_eq!(
-            CachePolicy::DETAIL_24H.cache_control_header(200, true, false),
+            CachePolicy::DETAIL_24H.cache_control_header(200, true, false, false),
             "public, max-age=30, s-maxage=30"
         );
         assert_eq!(
-            CachePolicy::DETAIL_24H.cache_control_header(404, false, false),
+            CachePolicy::DETAIL_24H.cache_control_header(200, false, true, false),
+            "public, max-age=60, s-maxage=60"
+        );
+        assert_eq!(
+            CachePolicy::DETAIL_24H.cache_control_header(404, false, false, false),
             "public, max-age=300, s-maxage=21600"
         );
     }

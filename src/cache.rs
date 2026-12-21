@@ -12,7 +12,10 @@ use flate2::write::GzEncoder;
 use moka::future::Cache as MokaCache;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
-use tracing::{debug, warn};
+use tokio_util::task::TaskTracker;
+use tracing::{debug, info, warn};
+
+use crate::allowlist::CACHE_SCHEMA_VERSION;
 
 const LAST_HIT_TOUCH_INTERVAL_SECS: i64 = 3600;
 
@@ -52,6 +55,11 @@ impl CachedEntry {
 
     pub fn last_hit_at(&self) -> i64 {
         self.last_hit_at.load(Ordering::Relaxed)
+    }
+
+    /// Weak ETag derived from fetch timestamp and compressed payload length.
+    pub fn etag(&self) -> String {
+        format!("W/\"{}-{}\"", self.fetched_at, self.body_gzip.len())
     }
 
     /// Atomically claims a lazy `last_hit_at` touch if at least `LAST_HIT_TOUCH_INTERVAL_SECS`
@@ -107,10 +115,16 @@ pub struct CacheStore {
     l1: MokaCache<String, Arc<CachedEntry>>,
     db: SqlitePool,
     l2_max_bytes: u64,
+    tasks: TaskTracker,
 }
 
 impl CacheStore {
-    pub async fn open(db_path: &Path, l1_max_bytes: u64, l2_max_bytes: u64) -> Result<Self> {
+    pub async fn open(
+        db_path: &Path,
+        l1_max_bytes: u64,
+        l2_max_bytes: u64,
+        tasks: TaskTracker,
+    ) -> Result<Self> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -133,6 +147,18 @@ impl CacheStore {
             .connect_with(opts)
             .await
             .context("Failed to open SQLite L2 cache")?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS cache_meta (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            ) WITHOUT ROWID
+            "#,
+        )
+        .execute(&db)
+        .await
+        .context("Failed to initialize cache_meta table")?;
 
         sqlx::query(
             r#"
@@ -163,6 +189,36 @@ impl CacheStore {
         .execute(&db)
         .await?;
 
+        let expected_ver = CACHE_SCHEMA_VERSION.to_string();
+        let current_ver: Option<String> =
+            sqlx::query_scalar("SELECT v FROM cache_meta WHERE k = 'schema_version'")
+                .fetch_optional(&db)
+                .await?;
+        if current_ver.as_deref() != Some(expected_ver.as_str()) {
+            let cleared = sqlx::query("DELETE FROM cache_entries")
+                .execute(&db)
+                .await?
+                .rows_affected();
+            sqlx::query(
+                r#"
+                INSERT INTO cache_meta (k, v) VALUES ('schema_version', ?1)
+                ON CONFLICT(k) DO UPDATE SET v = excluded.v
+                "#,
+            )
+            .bind(&expected_ver)
+            .execute(&db)
+            .await?;
+            if cleared > 0 {
+                let _ = sqlx::query("PRAGMA incremental_vacuum").execute(&db).await;
+                info!(
+                    previous_version = current_ver.as_deref().unwrap_or("none"),
+                    new_version = CACHE_SCHEMA_VERSION,
+                    cleared_entries = cleared,
+                    "Cleared L2 cache entries after schema version bump"
+                );
+            }
+        }
+
         let l1 = MokaCache::builder()
             .max_capacity(l1_max_bytes.max(1024 * 1024))
             .weigher(|k: &String, v: &Arc<CachedEntry>| -> u32 {
@@ -174,6 +230,7 @@ impl CacheStore {
             l1,
             db,
             l2_max_bytes,
+            tasks,
         })
     }
 
@@ -201,6 +258,34 @@ impl CacheStore {
         }
 
         // 2. Check L2 SQLite cache
+        let entry = self.fetch_l2_row(key).await?;
+        if now >= entry.stale_until {
+            return None;
+        }
+
+        let is_stale = !entry.is_fresh(now);
+        self.l1.insert(key.to_string(), entry.clone()).await;
+        self.maybe_touch_last_hit(key, &entry, now);
+
+        Some(CacheHit {
+            entry,
+            tier: CacheTier::L2,
+            is_stale,
+        })
+    }
+
+    /// Returns an expired `200 OK` entry still present in SQLite as a `STALE-IF-ERROR` fallback
+    /// when upstream is unreachable or failing. Never returns expired `404` rows.
+    pub async fn get_stale_fallback(&self, key: &str) -> Option<Arc<CachedEntry>> {
+        let entry = self.fetch_l2_row(key).await?;
+        if entry.status_code == 200 {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    async fn fetch_l2_row(&self, key: &str) -> Option<Arc<CachedEntry>> {
         let row = sqlx::query(
             r#"
             SELECT status_code, body_gzip, fetched_at, fresh_until, stale_until, last_hit_at
@@ -228,28 +313,14 @@ impl CacheStore {
         let stale_until: i64 = row.get("stale_until");
         let last_hit_at: i64 = row.get("last_hit_at");
 
-        if now >= stale_until {
-            return None;
-        }
-
-        let entry = Arc::new(CachedEntry {
+        Some(Arc::new(CachedEntry {
             status_code: status_code.clamp(100, 599) as u16,
             body_gzip: Bytes::from(body_vec),
             fetched_at,
             fresh_until,
             stale_until,
             last_hit_at: AtomicI64::new(last_hit_at),
-        });
-
-        let is_stale = !entry.is_fresh(now);
-        self.l1.insert(key.to_string(), entry.clone()).await;
-        self.maybe_touch_last_hit(key, &entry, now);
-
-        Some(CacheHit {
-            entry,
-            tier: CacheTier::L2,
-            is_stale,
-        })
+        }))
     }
 
     /// Lazily updates `last_hit_at` in SQLite at most once per hour per key (including hot L1 hits)
@@ -260,7 +331,7 @@ impl CacheStore {
         }
         let db = self.db.clone();
         let key_owned = key.to_string();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let _ = sqlx::query(
                 "UPDATE cache_entries SET last_hit_at = ?1 WHERE cache_key = ?2",
             )
@@ -362,6 +433,24 @@ impl CacheStore {
         Ok(stats)
     }
 
+    pub async fn health_check(&self) -> Result<()> {
+        let _: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&self.db)
+            .await
+            .context("SQLite health check failed")?;
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.db)
+            .await
+        {
+            warn!(error = %e, "SQLite WAL checkpoint on shutdown failed");
+        }
+        self.db.close().await;
+    }
+
     async fn live_db_bytes(&self) -> Result<u64> {
         let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
             .fetch_one(&self.db)
@@ -419,9 +508,15 @@ mod tests {
     #[tokio::test]
     async fn l1_hit_lazily_touches_sqlite_last_hit_at() {
         let dir = TempDir::new().unwrap();
-        let store = CacheStore::open(&dir.path().join("cache.db"), 4 * 1024 * 1024, 16 * 1024 * 1024)
-            .await
-            .unwrap();
+        let tasks = TaskTracker::new();
+        let store = CacheStore::open(
+            &dir.path().join("cache.db"),
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+            tasks.clone(),
+        )
+        .await
+        .unwrap();
 
         let base_ts = 1_700_000_000i64;
         let entry = Arc::new(
@@ -429,13 +524,14 @@ mod tests {
         );
         store.put("/configuration".to_string(), entry).await;
 
-        // Hit L1 more than 1 hour later -> should asynchronously touch last_hit_at in SQLite.
         let later_ts = base_ts + 4000;
         let hit = store.get("/configuration", later_ts).await.unwrap();
         assert_eq!(hit.tier, CacheTier::L1);
         assert_eq!(hit.entry.last_hit_at(), later_ts);
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tasks.close();
+        tasks.wait().await;
+
         let stored_ts: i64 = sqlx::query_scalar(
             "SELECT last_hit_at FROM cache_entries WHERE cache_key = '/configuration'",
         )
@@ -443,5 +539,32 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stored_ts, later_ts);
+    }
+
+    #[tokio::test]
+    async fn schema_version_mismatch_clears_old_entries() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("cache.db");
+        let store = CacheStore::open(&db_path, 4 * 1024 * 1024, 16 * 1024 * 1024, TaskTracker::new())
+            .await
+            .unwrap();
+        let entry = Arc::new(
+            CachedEntry::from_plain_json(200, br#"{"ok":true}"#, unix_now(), 86400, 86400).unwrap(),
+        );
+        store.put("/configuration".to_string(), entry).await;
+        assert_eq!(store.entry_count().await, 1);
+
+        // Simulate older schema version on disk.
+        sqlx::query("UPDATE cache_meta SET v = '1' WHERE k = 'schema_version'")
+            .execute(&store.db)
+            .await
+            .unwrap();
+        store.shutdown().await;
+
+        let store2 = CacheStore::open(&db_path, 4 * 1024 * 1024, 16 * 1024 * 1024, TaskTracker::new())
+            .await
+            .unwrap();
+        assert_eq!(store2.entry_count().await, 0);
+        assert!(store2.health_check().await.is_ok());
     }
 }

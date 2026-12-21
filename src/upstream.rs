@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -8,6 +9,7 @@ use tracing::warn;
 
 use crate::allowlist::CanonicalRequest;
 use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
+use crate::metrics::Metrics;
 
 const ERROR_SNIPPET_MAX_BYTES: usize = 256;
 
@@ -23,10 +25,16 @@ pub struct UpstreamClient {
     base_url: String,
     token: SecretString,
     timeout: Duration,
+    metrics: Arc<Metrics>,
 }
 
 impl UpstreamClient {
-    pub fn new(base_url: String, token: SecretString, timeout: Duration) -> Result<Self> {
+    pub fn new(
+        base_url: String,
+        token: SecretString,
+        timeout: Duration,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self> {
         let http = Client::builder()
             .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
@@ -44,6 +52,7 @@ impl UpstreamClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             timeout,
+            metrics,
         })
     }
 
@@ -64,6 +73,7 @@ impl UpstreamClient {
 
     pub async fn fetch(&self, req: &CanonicalRequest) -> Result<UpstreamResponse> {
         let url = format!("{}{}", self.base_url, req.upstream_path);
+        let started = Instant::now();
 
         for attempt in 0..2 {
             let mut builder = self
@@ -87,21 +97,24 @@ impl UpstreamClient {
 
             let status = resp.status();
 
-            if status == StatusCode::TOO_MANY_REQUESTS && attempt == 0 {
-                let retry_after = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(2)
-                    .clamp(1, 10);
-                warn!(
-                    path = %req.upstream_path,
-                    retry_after_secs = retry_after,
-                    "Upstream TMDB returned 429; retrying once"
-                );
-                tokio::time::sleep(Duration::from_secs(retry_after)).await;
-                continue;
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                Metrics::inc(&self.metrics.tmdb.upstream_429);
+                if attempt == 0 {
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(2)
+                        .clamp(1, 10);
+                    warn!(
+                        path = %req.upstream_path,
+                        retry_after_secs = retry_after,
+                        "Upstream TMDB returned 429; retrying once"
+                    );
+                    tokio::time::sleep(Duration::from_secs(retry_after)).await;
+                    continue;
+                }
             }
 
             if status != StatusCode::OK && status != StatusCode::NOT_FOUND {
@@ -113,6 +126,10 @@ impl UpstreamClient {
                 );
             }
 
+            if status == StatusCode::NOT_FOUND {
+                Metrics::inc(&self.metrics.tmdb.upstream_404);
+            }
+
             let content_type = resp
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -120,6 +137,7 @@ impl UpstreamClient {
                 .map(str::to_owned);
             let body = read_bounded_bytes(resp, DEFAULT_MAX_UPSTREAM_BYTES).await?;
             validate_json_response("TMDB", status, content_type.as_deref(), &body)?;
+            self.metrics.tmdb.record_latency(started.elapsed());
 
             return Ok(UpstreamResponse {
                 status_code: status.as_u16(),
@@ -166,7 +184,11 @@ pub(crate) fn validate_json_response(
                 content_type.unwrap_or("missing")
             );
         }
-    } else if status == StatusCode::NOT_FOUND && content_type.is_some() && !ct_is_json && !looks_like_json {
+    } else if status == StatusCode::NOT_FOUND
+        && content_type.is_some()
+        && !ct_is_json
+        && !looks_like_json
+    {
         bail!(
             "Upstream {provider} returned non-JSON 404 payload (content-type: {})",
             content_type.unwrap_or("missing")

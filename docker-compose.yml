@@ -4,12 +4,19 @@ services:
     image: ghcr.io/marqueemedia/marquee-metadata-relay:latest
     container_name: marquee-metadata-relay
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
     env_file:
       - .env
     environment:
       BIND_ADDR: "0.0.0.0:8080"
       CACHE_DB_PATH: "/data/cache.db"
       TRUST_CF_HEADER: "true"
+      TRUST_XFF_HEADER: "false"
       LOG_JSON: "true"
       # Optional: set PUID/PGID (e.g. 99/100 for Unraid nobody:users)
       PUID: "${PUID:-1000}"

@@ -11,9 +11,11 @@ Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata
   - **Tier 0:** Cloudflare Free Edge CDN via `Cache-Control: public, max-age=..., s-maxage=..., stale-while-revalidate=...`
   - **Tier 1:** Bounded in-memory LRU (`moka`) storing gzip-compressed JSON
   - **Tier 2:** Persistent SQLite (WAL mode) with automatic TTL + LRU size pruning
-- **Singleflight coalescing:** Concurrent cache misses for the same key share 1 upstream request.
-- **Stale-while-revalidate:** Serves stale cached responses immediately while refreshing in the background.
-- **Independent upstream rate limiters + dual per-IP buckets:** Separate upstream pacing for TMDB (`35 RPS`) and TVDB (`15 RPS`) so movie bursts never throttle TV lookups.
+- **Singleflight coalescing + overload protection:** Concurrent cache misses for the same key share 1 detached upstream request (cancellation-safe); bounded per-provider concurrency & wait timeouts shed excess misses with `503 Service Unavailable` + `Retry-After`.
+- **Stale-while-revalidate & stale-if-error:** Serves stale cached responses immediately while refreshing in the background (with capped SWR concurrency), and falls back to expired SQLite `200 OK` entries (`STALE-IF-ERROR`) if TMDB/TVDB has an outage.
+- **Zero-copy gzip & `ETag` (`304 Not Modified`):** Streams pre-compressed gzip bytes directly when `Accept-Encoding: gzip` is present and supports RFC 9110 weak `ETag` / `If-None-Match` revalidation.
+- **Independent upstream rate limiters + IPv6 `/64` per-IP buckets:** Separate upstream pacing for TMDB (`35 RPS`) and TVDB (`15 RPS`), TVDB `/login` failure backoff cooldown, and IPv6 `/64` subnet normalization.
+- **Observability:** JSON metrics at `/metrics` and Prometheus text exposition at `/metrics?format=prometheus` (or `Accept: text/plain`), plus SQLite-checked `/healthz`.
 - **100% `rustls` (zero OpenSSL)** — single small binary, multi-arch Docker friendly (`amd64` / `arm64`).
 
 ## Quick Start (Oracle Free Tier + Cloudflare Tunnel)
@@ -48,6 +50,10 @@ Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata
    #   X-Marquee-Cache: MISS (first call), then HIT-L1 or CF-Cache-Status: HIT
    #   Cache-Control: public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800
    ```
+
+## Client Integration
+
+See [MARQUEE_CLIENT_GUIDE.md](MARQUEE_CLIENT_GUIDE.md) for client-side URL canonicalization, `ETag`/`304` usage, rate-limit pacing, and allowlisted endpoint tables.
 
 ## Local Development & Tests
 

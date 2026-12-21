@@ -37,6 +37,14 @@ pub struct Config {
     pub tvdb_upstream_rps: u32,
     /// Global upstream burst capacity toward TVDB.
     pub tvdb_upstream_burst: u32,
+    /// Maximum concurrent in-flight upstream requests to TMDB.
+    pub max_inflight_tmdb: usize,
+    /// Maximum concurrent in-flight upstream requests to TVDB.
+    pub max_inflight_tvdb: usize,
+    /// Maximum concurrent background stale-while-revalidate refreshes.
+    pub max_concurrent_swr: usize,
+    /// Maximum time a cache miss waits for an upstream rate-limit/concurrency slot before shedding with 503.
+    pub upstream_max_wait: Duration,
     /// Per-IP rate limit for cache hits (req/sec).
     pub ip_hit_rps: u32,
     /// Per-IP burst for cache hits.
@@ -47,8 +55,10 @@ pub struct Config {
     pub ip_miss_burst: u32,
     /// Upstream request timeout.
     pub upstream_timeout: Duration,
-    /// Whether to trust `CF-Connecting-IP` / `X-Forwarded-For` headers (behind Cloudflare/reverse proxy).
+    /// Whether to trust `CF-Connecting-IP` (behind Cloudflare Tunnel / CDN).
     pub trust_cf_header: bool,
+    /// Whether to trust `X-Forwarded-For` leftmost IP (for non-Cloudflare reverse proxies like Caddy/Nginx).
+    pub trust_xff_header: bool,
     /// Optional shared bearer token to restrict `/3/*` and `/v4/*` to private self-hosted clients.
     pub relay_auth_token: Option<SecretString>,
     /// Optional bearer token protecting `/metrics` (if unset, `/metrics` is open on the bind interface).
@@ -89,12 +99,17 @@ impl Config {
         let upstream_burst = parse_env("UPSTREAM_BURST", 40)?;
         let tvdb_upstream_rps = parse_env("TVDB_UPSTREAM_RPS", 15)?;
         let tvdb_upstream_burst = parse_env("TVDB_UPSTREAM_BURST", 20)?;
+        let max_inflight_tmdb = parse_env("MAX_INFLIGHT_TMDB", 32usize)?;
+        let max_inflight_tvdb = parse_env("MAX_INFLIGHT_TVDB", 16usize)?;
+        let max_concurrent_swr = parse_env("MAX_CONCURRENT_SWR", 8usize)?;
+        let upstream_max_wait_ms = parse_env("UPSTREAM_MAX_WAIT_MS", 5000u64)?;
         let ip_hit_rps = parse_env("IP_HIT_RPS", 60)?;
         let ip_hit_burst = parse_env("IP_HIT_BURST", 120)?;
         let ip_miss_rps = parse_env("IP_MISS_RPS", 8)?;
         let ip_miss_burst = parse_env("IP_MISS_BURST", 20)?;
         let upstream_timeout_secs = parse_env("UPSTREAM_TIMEOUT_SECS", 15)?;
         let trust_cf_header = parse_bool_env("TRUST_CF_HEADER", true);
+        let trust_xff_header = parse_bool_env("TRUST_XFF_HEADER", false);
         let prune_interval_secs = parse_env("PRUNE_INTERVAL_SECS", 900)?;
         let log_json = parse_bool_env("LOG_JSON", false);
 
@@ -115,12 +130,17 @@ impl Config {
             upstream_burst: upstream_burst.max(1),
             tvdb_upstream_rps: tvdb_upstream_rps.max(1),
             tvdb_upstream_burst: tvdb_upstream_burst.max(1),
+            max_inflight_tmdb: max_inflight_tmdb.max(1),
+            max_inflight_tvdb: max_inflight_tvdb.max(1),
+            max_concurrent_swr: max_concurrent_swr.max(1),
+            upstream_max_wait: Duration::from_millis(upstream_max_wait_ms.max(50)),
             ip_hit_rps: ip_hit_rps.max(1),
             ip_hit_burst: ip_hit_burst.max(1),
             ip_miss_rps: ip_miss_rps.max(1),
             ip_miss_burst: ip_miss_burst.max(1),
             upstream_timeout: Duration::from_secs(upstream_timeout_secs.max(1)),
             trust_cf_header,
+            trust_xff_header,
             relay_auth_token,
             metrics_token,
             prune_interval: Duration::from_secs(prune_interval_secs.max(10)),

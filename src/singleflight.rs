@@ -4,14 +4,16 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
-type Slot<T> = watch::Receiver<Option<Result<T, String>>>;
+type Slot<T, E> = watch::Receiver<Option<Result<T, E>>>;
 
-struct InflightGuard<T: Clone + Send + Sync + 'static> {
-    inflight: Arc<Mutex<HashMap<String, Slot<T>>>>,
+struct InflightGuard<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> {
+    inflight: Arc<Mutex<HashMap<String, Slot<T, E>>>>,
     key: String,
 }
 
-impl<T: Clone + Send + Sync + 'static> Drop for InflightGuard<T> {
+impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Drop
+    for InflightGuard<T, E>
+{
     fn drop(&mut self) {
         if let Ok(mut map) = self.inflight.lock() {
             map.remove(&self.key);
@@ -24,17 +26,20 @@ impl<T: Clone + Send + Sync + 'static> Drop for InflightGuard<T> {
 /// Leader work runs in a detached Tokio task guarded by a `Drop` cleanup handle so that
 /// cancelling or timing out a single caller never orphans an in-flight key or breaks
 /// coalesced followers.
-pub struct Singleflight<T: Clone + Send + Sync + 'static> {
-    inflight: Arc<Mutex<HashMap<String, Slot<T>>>>,
+pub struct Singleflight<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static = String>
+{
+    inflight: Arc<Mutex<HashMap<String, Slot<T, E>>>>,
 }
 
-impl<T: Clone + Send + Sync + 'static> Default for Singleflight<T> {
+impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Default
+    for Singleflight<T, E>
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Clone + Send + Sync + 'static> Singleflight<T> {
+impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Singleflight<T, E> {
     pub fn new() -> Self {
         Self {
             inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -43,10 +48,11 @@ impl<T: Clone + Send + Sync + 'static> Singleflight<T> {
 
     /// Runs `work` once for `key`, sharing the outcome with any concurrent callers for `key`.
     /// Returns `(result, was_coalesced)`.
-    pub async fn work<F, Fut>(&self, key: &str, work: F) -> (Result<T, String>, bool)
+    pub async fn work<F, Fut>(&self, key: &str, work: F) -> (Result<T, E>, bool)
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, String>> + Send + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+        E: From<String>,
     {
         let (mut rx, coalesced) = {
             let mut map = self
@@ -80,7 +86,9 @@ impl<T: Clone + Send + Sync + 'static> Singleflight<T> {
             }
             if rx.changed().await.is_err() {
                 return (
-                    Err("In-flight upstream request terminated unexpectedly".to_string()),
+                    Err(E::from(
+                        "In-flight upstream request terminated unexpectedly".to_string(),
+                    )),
                     coalesced,
                 );
             }
@@ -96,7 +104,7 @@ impl<T: Clone + Send + Sync + 'static> Singleflight<T> {
     }
 }
 
-pub type SharedSingleflight<T> = Arc<Singleflight<T>>;
+pub type SharedSingleflight<T, E = String> = Arc<Singleflight<T, E>>;
 
 #[cfg(test)]
 mod tests {
@@ -110,7 +118,6 @@ mod tests {
         let sf = Arc::new(Singleflight::<u32>::new());
         let calls = Arc::new(AtomicUsize::new(0));
 
-        // Start a leader call and cancel the caller before work finishes.
         let sf_leader = Arc::clone(&sf);
         let calls_leader = Arc::clone(&calls);
         let leader_handle = tokio::spawn(async move {
@@ -123,27 +130,21 @@ mod tests {
                 .await
         });
 
-        // Give leader time to register the slot.
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(sf.is_inflight("k1"));
 
-        // Attach a follower, then abort the leader caller!
         let sf_follower = Arc::clone(&sf);
         let follower_handle = tokio::spawn(async move {
-            sf_follower
-                .work("k1", || async { Ok(999) })
-                .await
+            sf_follower.work("k1", || async { Ok(999) }).await
         });
         tokio::time::sleep(Duration::from_millis(10)).await;
         leader_handle.abort();
 
-        // Follower still receives the leader's result.
         let (res, coalesced) = follower_handle.await.unwrap();
         assert_eq!(res, Ok(42));
         assert!(coalesced);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Slot is cleaned up, so a subsequent call runs fresh without error.
         assert!(!sf.is_inflight("k1"));
         let (res2, coalesced2) = sf.work("k1", || async { Ok(7) }).await;
         assert_eq!(res2, Ok(7));
@@ -162,7 +163,6 @@ mod tests {
         assert!(!coalesced);
         assert!(!sf.is_inflight("panic-key"));
 
-        // Subsequent call succeeds normally.
         let (res2, coalesced2) = sf.work("panic-key", || async { Ok(123) }).await;
         assert_eq!(res2, Ok(123));
         assert!(!coalesced2);

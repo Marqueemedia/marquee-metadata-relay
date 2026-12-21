@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    let router = build_router(state);
+    let router = build_router(state.clone());
     let listener = TcpListener::bind(cfg.bind_addr)
         .await
         .with_context(|| format!("Failed to bind to {}", cfg.bind_addr))?;
@@ -64,6 +64,7 @@ async fn main() -> Result<()> {
 
     cancel.cancel();
     let _ = prune_handle.await;
+    state.shutdown().await;
     info!("marquee-metadata-relay shut down cleanly");
     Ok(())
 }

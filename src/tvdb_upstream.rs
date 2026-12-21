@@ -10,6 +10,7 @@ use tracing::{debug, warn};
 
 use crate::allowlist::CanonicalRequest;
 use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
+use crate::metrics::Metrics;
 use crate::upstream::{
     UpstreamResponse, format_snippet, read_bounded_bytes, read_error_snippet,
     validate_json_response,
@@ -19,6 +20,8 @@ use crate::upstream::{
 const TVDB_JWT_PROACTIVE_TTL: Duration = Duration::from_secs(24 * 24 * 3600);
 const TVDB_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const TVDB_LOGIN_MAX_BYTES: usize = 64 * 1024;
+/// Cooldown after a failed `/login` so concurrent misses fail fast instead of hammering TVDB auth.
+const TVDB_LOGIN_FAILURE_BACKOFF: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 struct CachedJwt {
@@ -37,7 +40,8 @@ struct TvdbLoginData {
 }
 
 /// Hardened upstream TVDB v4 client that manages `POST /login` JWT auth internally
-/// with singleflight login deduplication, compare-and-invalidate 401 refresh, and 429 retry.
+/// with singleflight login deduplication, failure backoff cooldown, compare-and-invalidate
+/// 401 refresh, and 429 retry.
 #[derive(Clone)]
 pub struct TvdbUpstreamClient {
     http: Client,
@@ -45,8 +49,10 @@ pub struct TvdbUpstreamClient {
     api_key: SecretString,
     pin: Option<SecretString>,
     timeout: Duration,
+    metrics: Arc<Metrics>,
     jwt_cache: Arc<RwLock<Option<CachedJwt>>>,
-    login_lock: Arc<Mutex<()>>,
+    /// Serializes `/login` calls and records an optional cooldown deadline after login failures.
+    login_backoff: Arc<Mutex<Option<Instant>>>,
 }
 
 impl TvdbUpstreamClient {
@@ -55,6 +61,7 @@ impl TvdbUpstreamClient {
         api_key: SecretString,
         pin: Option<SecretString>,
         timeout: Duration,
+        metrics: Arc<Metrics>,
     ) -> Result<Self> {
         let http = Client::builder()
             .use_rustls_tls()
@@ -74,8 +81,9 @@ impl TvdbUpstreamClient {
             api_key,
             pin: pin.filter(|p| !p.expose_secret().trim().is_empty()),
             timeout,
+            metrics,
             jwt_cache: Arc::new(RwLock::new(None)),
-            login_lock: Arc::new(Mutex::new(())),
+            login_backoff: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -88,6 +96,7 @@ impl TvdbUpstreamClient {
     }
 
     async fn login_locked(&self) -> Result<String> {
+        Metrics::inc(&self.metrics.tvdb_logins_total);
         let url = format!("{}/login", self.base_url);
         let key = self.api_key.expose_secret().trim();
         let payload = match &self.pin {
@@ -144,15 +153,30 @@ impl TvdbUpstreamClient {
         if let Some(tok) = self.cached_valid_token().await {
             return Ok(tok);
         }
-        let _guard = self.login_lock.lock().await;
+        let mut backoff_until = self.login_backoff.lock().await;
         if let Some(tok) = self.cached_valid_token().await {
             return Ok(tok);
         }
-        self.login_locked().await
+        if let Some(until) = *backoff_until
+            && Instant::now() < until
+        {
+            bail!("Upstream TVDB v4 /login temporarily in backoff after recent failure");
+        }
+        match self.login_locked().await {
+            Ok(tok) => {
+                *backoff_until = None;
+                Ok(tok)
+            }
+            Err(err) => {
+                Metrics::inc(&self.metrics.tvdb_login_errors);
+                *backoff_until = Some(Instant::now() + TVDB_LOGIN_FAILURE_BACKOFF);
+                Err(err)
+            }
+        }
     }
 
     async fn invalidate_token_if_matches(&self, expected: &str) {
-        let _guard = self.login_lock.lock().await;
+        let _guard = self.login_backoff.lock().await;
         let mut cache = self.jwt_cache.write().await;
         if cache
             .as_ref()
@@ -164,6 +188,7 @@ impl TvdbUpstreamClient {
 
     pub async fn fetch(&self, req: &CanonicalRequest) -> Result<UpstreamResponse> {
         let url = format!("{}{}", self.base_url, req.upstream_path);
+        let started = Instant::now();
         let mut refreshed_auth = false;
         let mut retried_rate_limit = false;
 
@@ -188,6 +213,7 @@ impl TvdbUpstreamClient {
 
             if status == StatusCode::UNAUTHORIZED && !refreshed_auth {
                 refreshed_auth = true;
+                Metrics::inc(&self.metrics.tvdb_401_refreshes);
                 warn!(
                     path = %req.upstream_path,
                     "Upstream TVDB returned 401; invalidating cached JWT and retrying once"
@@ -196,22 +222,25 @@ impl TvdbUpstreamClient {
                 continue;
             }
 
-            if status == StatusCode::TOO_MANY_REQUESTS && !retried_rate_limit {
-                retried_rate_limit = true;
-                let retry_after = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(2)
-                    .clamp(1, 10);
-                warn!(
-                    path = %req.upstream_path,
-                    retry_after_secs = retry_after,
-                    "Upstream TVDB returned 429; retrying once"
-                );
-                tokio::time::sleep(Duration::from_secs(retry_after)).await;
-                continue;
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                Metrics::inc(&self.metrics.tvdb.upstream_429);
+                if !retried_rate_limit {
+                    retried_rate_limit = true;
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(2)
+                        .clamp(1, 10);
+                    warn!(
+                        path = %req.upstream_path,
+                        retry_after_secs = retry_after,
+                        "Upstream TVDB returned 429; retrying once"
+                    );
+                    tokio::time::sleep(Duration::from_secs(retry_after)).await;
+                    continue;
+                }
             }
 
             if status != StatusCode::OK && status != StatusCode::NOT_FOUND {
@@ -223,6 +252,10 @@ impl TvdbUpstreamClient {
                 );
             }
 
+            if status == StatusCode::NOT_FOUND {
+                Metrics::inc(&self.metrics.tvdb.upstream_404);
+            }
+
             let content_type = resp
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -230,6 +263,7 @@ impl TvdbUpstreamClient {
                 .map(str::to_owned);
             let body = read_bounded_bytes(resp, DEFAULT_MAX_UPSTREAM_BYTES).await?;
             validate_json_response("TVDB", status, content_type.as_deref(), &body)?;
+            self.metrics.tvdb.record_latency(started.elapsed());
 
             return Ok(UpstreamResponse {
                 status_code: status.as_u16(),
