@@ -17,7 +17,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Provider circuit breaker OPEN for {{ $labels.provider }}"
+          summary: "Provider circuit breaker TRIPPED for {{ $labels.provider }}"
           description: "Upstream {{ $labels.provider }} failed repeatedly; relay is serving STALE-IF-ERROR / 503."
 
       - alert: MarqueeRelayHigh5xxRate
