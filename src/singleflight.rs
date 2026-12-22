@@ -3,6 +3,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
+use tokio_util::task::TaskTracker;
 
 type Slot<T, E> = watch::Receiver<Option<Result<T, E>>>;
 
@@ -15,20 +16,23 @@ impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Drop
     for InflightGuard<T, E>
 {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.inflight.lock() {
-            map.remove(&self.key);
-        }
+        let mut map = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&self.key);
     }
 }
 
 /// Coalesces concurrent requests for the same cache key into a single upstream call.
 ///
-/// Leader work runs in a detached Tokio task guarded by a `Drop` cleanup handle so that
-/// cancelling or timing out a single caller never orphans an in-flight key or breaks
-/// coalesced followers.
+/// Leader work runs in a detached Tokio task (optionally tracked by a `TaskTracker` for
+/// graceful shutdown) guarded by a `Drop` cleanup handle so that cancelling or timing out
+/// a single caller never orphans an in-flight key or breaks coalesced followers.
 pub struct Singleflight<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static = String>
 {
     inflight: Arc<Mutex<HashMap<String, Slot<T, E>>>>,
+    tasks: Option<TaskTracker>,
 }
 
 impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Default
@@ -43,6 +47,14 @@ impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Singlef
     pub fn new() -> Self {
         Self {
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            tasks: None,
+        }
+    }
+
+    pub fn with_tracker(tasks: TaskTracker) -> Self {
+        Self {
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Some(tasks),
         }
     }
 
@@ -67,14 +79,19 @@ impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Singlef
 
                 let inflight = Arc::clone(&self.inflight);
                 let key_owned = key.to_string();
-                tokio::spawn(async move {
+                let fut = async move {
                     let _guard = InflightGuard {
                         inflight,
                         key: key_owned,
                     };
                     let outcome = work().await;
                     let _ = tx.send(Some(outcome));
-                });
+                };
+                if let Some(ref tracker) = self.tasks {
+                    tracker.spawn(fut);
+                } else {
+                    tokio::spawn(fut);
+                }
 
                 (rx, false)
             }
@@ -101,6 +118,14 @@ impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> Singlef
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(key)
+    }
+
+    /// Number of currently active singleflight keys.
+    pub fn inflight_len(&self) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 }
 
@@ -132,11 +157,11 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(sf.is_inflight("k1"));
+        assert_eq!(sf.inflight_len(), 1);
 
         let sf_follower = Arc::clone(&sf);
-        let follower_handle = tokio::spawn(async move {
-            sf_follower.work("k1", || async { Ok(999) }).await
-        });
+        let follower_handle =
+            tokio::spawn(async move { sf_follower.work("k1", || async { Ok(999) }).await });
         tokio::time::sleep(Duration::from_millis(10)).await;
         leader_handle.abort();
 
@@ -146,6 +171,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         assert!(!sf.is_inflight("k1"));
+        assert_eq!(sf.inflight_len(), 0);
         let (res2, coalesced2) = sf.work("k1", || async { Ok(7) }).await;
         assert_eq!(res2, Ok(7));
         assert!(!coalesced2);

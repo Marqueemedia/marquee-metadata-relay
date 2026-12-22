@@ -45,6 +45,8 @@ pub struct Config {
     pub max_concurrent_swr: usize,
     /// Maximum time a cache miss waits for an upstream rate-limit/concurrency slot before shedding with 503.
     pub upstream_max_wait: Duration,
+    /// Maximum total concurrent incoming HTTP requests accepted by the relay.
+    pub max_concurrent_requests: usize,
     /// Per-IP rate limit for cache hits (req/sec).
     pub ip_hit_rps: u32,
     /// Per-IP burst for cache hits.
@@ -53,6 +55,18 @@ pub struct Config {
     pub ip_miss_rps: u32,
     /// Per-IP burst for cache misses.
     pub ip_miss_burst: u32,
+    /// Stricter per-IP rate limit for high-cardinality routes (`/search/*`, `/discover/movie`).
+    pub ip_search_rps: u32,
+    /// Per-IP burst for high-cardinality routes.
+    pub ip_search_burst: u32,
+    /// Rolling UTC daily upstream request budget for TMDB (`0` = unlimited).
+    pub tmdb_daily_quota: u64,
+    /// Rolling UTC daily upstream request budget for TVDB (`0` = unlimited).
+    pub tvdb_daily_quota: u64,
+    /// Reject `/3/*` and `/v4/*` requests carrying browser `Origin` or `Referer` headers with `403`.
+    pub block_browser_hotlink: bool,
+    /// Optional required `User-Agent` prefix (e.g. `Marquee/`); requests not matching return `403`.
+    pub require_user_agent_prefix: Option<String>,
     /// Upstream request timeout.
     pub upstream_timeout: Duration,
     /// Whether to trust `CF-Connecting-IP` (behind Cloudflare Tunnel / CDN).
@@ -65,8 +79,10 @@ pub struct Config {
     pub metrics_token: Option<SecretString>,
     /// Interval between background L2 cache pruning passes.
     pub prune_interval: Duration,
-    /// Interval between background TVDB `/updates?type=series` cache invalidation polls (0 = disabled).
+    /// Interval between background TVDB `/updates` cache invalidation polls (0 = disabled).
     pub tvdb_sync_updates_interval: Duration,
+    /// Interval between background TMDB `/movie/changes` & `/tv/changes` invalidation polls (0 = disabled).
+    pub tmdb_sync_changes_interval: Duration,
     /// Whether to emit JSON logs instead of human-readable logs.
     pub log_json: bool,
 }
@@ -105,18 +121,27 @@ impl Config {
         let max_inflight_tvdb = parse_env("MAX_INFLIGHT_TVDB", 16usize)?;
         let max_concurrent_swr = parse_env("MAX_CONCURRENT_SWR", 8usize)?;
         let upstream_max_wait_ms = parse_env("UPSTREAM_MAX_WAIT_MS", 5000u64)?;
+        let max_concurrent_requests = parse_env("MAX_CONCURRENT_REQUESTS", 512usize)?;
         let ip_hit_rps = parse_env("IP_HIT_RPS", 60)?;
         let ip_hit_burst = parse_env("IP_HIT_BURST", 120)?;
         let ip_miss_rps = parse_env("IP_MISS_RPS", 8)?;
         let ip_miss_burst = parse_env("IP_MISS_BURST", 20)?;
+        let ip_search_rps = parse_env("IP_SEARCH_RPS", 2)?;
+        let ip_search_burst = parse_env("IP_SEARCH_BURST", 10)?;
+        let tmdb_daily_quota = parse_env("TMDB_DAILY_QUOTA", 200_000u64)?;
+        let tvdb_daily_quota = parse_env("TVDB_DAILY_QUOTA", 100_000u64)?;
+        let block_browser_hotlink = parse_bool_env("BLOCK_BROWSER_HOTLINK", true)?;
+        let require_user_agent_prefix = opt_str_env("REQUIRE_USER_AGENT_PREFIX");
         let upstream_timeout_secs = parse_env("UPSTREAM_TIMEOUT_SECS", 15)?;
-        let trust_cf_header = parse_bool_env("TRUST_CF_HEADER", true);
-        let trust_xff_header = parse_bool_env("TRUST_XFF_HEADER", false);
+        let trust_cf_header = parse_bool_env("TRUST_CF_HEADER", false)?;
+        let trust_xff_header = parse_bool_env("TRUST_XFF_HEADER", false)?;
         let prune_interval_secs = parse_env("PRUNE_INTERVAL_SECS", 900)?;
         let tvdb_sync_updates_secs = parse_env("TVDB_SYNC_UPDATES_SECS", 900u64)?;
-        let log_json = parse_bool_env("LOG_JSON", false);
+        let tmdb_sync_changes_secs = parse_env("TMDB_SYNC_CHANGES_SECS", 3600u64)?;
+        let log_json = parse_bool_env("LOG_JSON", false)?;
 
-        let relay_auth_token = opt_secret_env("RELAY_AUTH_TOKEN");
+        let relay_auth_token = opt_secret_env("RELAY_AUTH_TOKEN")
+            .or_else(|| opt_secret_env("MARQUEE_METADATA_RELAY_TOKEN"));
         let metrics_token = opt_secret_env("METRICS_TOKEN");
 
         Ok(Self {
@@ -137,10 +162,17 @@ impl Config {
             max_inflight_tvdb: max_inflight_tvdb.max(1),
             max_concurrent_swr: max_concurrent_swr.max(1),
             upstream_max_wait: Duration::from_millis(upstream_max_wait_ms.max(50)),
+            max_concurrent_requests: max_concurrent_requests.max(16),
             ip_hit_rps: ip_hit_rps.max(1),
             ip_hit_burst: ip_hit_burst.max(1),
             ip_miss_rps: ip_miss_rps.max(1),
             ip_miss_burst: ip_miss_burst.max(1),
+            ip_search_rps: ip_search_rps.max(1),
+            ip_search_burst: ip_search_burst.max(1),
+            tmdb_daily_quota,
+            tvdb_daily_quota,
+            block_browser_hotlink,
+            require_user_agent_prefix,
             upstream_timeout: Duration::from_secs(upstream_timeout_secs.max(1)),
             trust_cf_header,
             trust_xff_header,
@@ -148,6 +180,7 @@ impl Config {
             metrics_token,
             prune_interval: Duration::from_secs(prune_interval_secs.max(10)),
             tvdb_sync_updates_interval: Duration::from_secs(tvdb_sync_updates_secs),
+            tmdb_sync_changes_interval: Duration::from_secs(tmdb_sync_changes_secs),
             log_json,
         })
     }
@@ -174,15 +207,26 @@ where
     }
 }
 
-fn parse_bool_env(key: &str, default: bool) -> bool {
+fn parse_bool_env(key: &str, default: bool) -> Result<bool> {
     match std::env::var(key) {
-        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => default,
-        },
-        Err(_) => default,
+        Ok(raw) if !raw.trim().is_empty() => parse_bool_str(key, &raw),
+        _ => Ok(default),
     }
+}
+
+fn parse_bool_str(key: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => bail!("Invalid boolean {key}='{raw}' (expected true/false/1/0/yes/no/on/off)"),
+    }
+}
+
+fn opt_str_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn opt_secret_env(key: &str) -> Option<SecretString> {
@@ -191,4 +235,21 @@ fn opt_secret_env(key: &str) -> Option<SecretString> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(SecretString::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_str_accepts_valid_and_rejects_typos() {
+        assert!(parse_bool_str("K", "true").unwrap());
+        assert!(parse_bool_str("K", "1").unwrap());
+        assert!(parse_bool_str("K", "YES").unwrap());
+        assert!(!parse_bool_str("K", "false").unwrap());
+        assert!(!parse_bool_str("K", "0").unwrap());
+        assert!(!parse_bool_str("K", "off").unwrap());
+        assert!(parse_bool_str("K", "flase").is_err());
+        assert!(parse_bool_str("K", "treu").is_err());
+    }
 }

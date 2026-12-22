@@ -52,7 +52,7 @@ Apply these rules whenever Marquee builds a relay URL:
 
 - **Always send `Accept-Encoding: gzip`:** The relay stores gzip-compressed JSON in L1/L2 and streams those bytes directly (zero-copy) when `Accept-Encoding: gzip` is present.
 - **Use `ETag` + `If-None-Match` on metadata refreshes:**
-  - Every `200 OK` response includes a weak `ETag` (e.g., `ETag: W/"1734795000-4821"`).
+  - Every `200 OK` response includes a stable content-hashed weak `ETag` (e.g., `ETag: W/"a1b2c3d4e5f60718-4821"`). Because it is derived from the payload content rather than fetch time, unchanged metadata keeps the same `ETag` even after origin TTL refreshes.
   - Store the `ETag` alongside cached records in Marquee's local database and send `If-None-Match: <etag>` when revalidating.
   - When unchanged, the relay responds with **`304 Not Modified`** and an empty body—saving bandwidth for both Marquee and the relay.
 - **Honor `Cache-Control: max-age` locally:** Avoid re-requesting `/3/configuration` or `/v4/languages` on every app launch.
@@ -80,10 +80,10 @@ Only read-only `GET` requests matching the routes below are allowed (all others 
 | Endpoint | Allowed Query Parameters | Origin Fresh / Edge TTL |
 |---|---|---|
 | `/3/configuration` | *(none)* | 24h / 24h |
-| `/3/movie/{id}` | `append_to_response` (`alternative_titles`, `credits`, `external_ids`, `release_dates`), `language` | 24h / 6h |
+| `/3/movie/{id}` | `append_to_response` (`alternative_titles`, `credits`, `external_ids`, `release_dates`), `language` | 24h / 6h *(7d / 24h if released >1y ago)* |
 | `/3/movie/{id}/recommendations` | `language`, `page` (`1..100`) | 24h / 6h |
 | `/3/movie/upcoming` | `language`, `region`, `page` (`1..100`) | 2h / 1h |
-| `/3/tv/{id}` | `append_to_response` (`aggregate_credits`, `alternative_titles`, `content_ratings`, `credits`, `external_ids`), `language` | 12h / 4h |
+| `/3/tv/{id}` | `append_to_response` (`aggregate_credits`, `alternative_titles`, `content_ratings`, `credits`, `external_ids`), `language` | 12h / 4h *(7d / 24h if Ended/Canceled)* |
 | `/3/tv/{id}/season/{season}` | `language` | 12h / 4h |
 | `/3/tv/{id}/episode_groups` | `language` | 24h / 6h |
 | `/3/tv/episode_group/{group_id}` | `language` | 24h / 6h |
@@ -103,9 +103,9 @@ Only read-only `GET` requests matching the routes below are allowed (all others 
 | Endpoint | Allowed Query Parameters | Origin Fresh / Edge TTL |
 |---|---|---|
 | `/v4/languages` | *(none)* | 24h / 24h |
-| `/v4/series/{id}/extended` | `meta` (`translations`, `episodes`), `short` (`true`/`false`) | 12h / 4h |
-| `/v4/series/{id}/episodes/{season_type}` | `page` (`0..49`, default `0`), `season`, `episodeNumber`, `airDate` (`YYYY-MM-DD`) | 12h / 4h |
-| `/v4/series/{id}/episodes/{season_type}/{lang}` | `page` (`0..49`, default `0`) | 12h / 4h |
+| `/v4/series/{id}/extended` | `meta` (`translations`, `episodes`), `short` (`true`/`false`) | 12h / 4h *(7d / 24h if Ended)* |
+| `/v4/series/{id}/episodes/{season_type}` | `page` (`0..49`, default `0`), `season` (`0..2100`), `episodeNumber` (`0..5000`), `airDate` (`YYYY-MM-DD`) | 12h / 4h *(7d / 24h if Ended)* |
+| `/v4/series/{id}/episodes/{season_type}/{lang}` | `page` (`0..49`, default `0`) | 12h / 4h *(7d / 24h if Ended)* |
 | `/v4/search` | `query` (**required**; `q` accepted as alias), `type` (`series` only), `year`, `limit` (`1..50`), `offset` (`0..200`), `primaryLanguage` | 2h / 1h |
 | `/v4/search/remoteid/{remote_id}` | *(none)* | 24h / 6h |
 | `/v4/updates` | `since` (**required**, within 90d), `type` (`series`, `episodes`, `seasons`; default `series`), `action` (`create`, `update`, `delete`), `page` (`0..20`, default `0`) | 15m / 10m |
@@ -117,9 +117,10 @@ Only read-only `GET` requests matching the routes below are allowed (all others 
 - **Per-IP rate limits** (IPv6 clients share a `/64` bucket):
   - **Cache hits:** `60 RPS` (burst `120`)
   - **Cache misses:** `8 RPS` (burst `20`)
+  - **High-cardinality search & discover (`/3/search/*`, `/3/discover/movie`, `/v4/search`):** `2 RPS` (burst `10`)
 - **Bulk library scan pacing:** During initial imports of large/obscure libraries (high miss rate), cap client concurrency to **4–6 in-flight metadata requests** and bundle sub-resources via `append_to_response` instead of making separate calls.
-- **Search-as-you-type debouncing:** Debounce `/3/search/*` and `/v4/search` requests by **300–500ms** with a **2–3 character minimum** (and note that Cloudflare edge rate-limits search at `20 req / 10s` per IP).
-- **User-Agent:** Always send `User-Agent: Marquee/<semver>` on `/3/*` and `/v4/*` (Cloudflare WAF enforces the `Marquee/` prefix on metadata routes).
+- **Search-as-you-type debouncing:** Debounce `/3/search/*` and `/v4/search` requests by **300–500ms** with a **2–3 character minimum** (and note both Cloudflare edge and origin enforce stricter search rate limits).
+- **User-Agent & browser headers:** Always send `User-Agent: Marquee/<semver>` and **never** send browser `Origin` or `Referer` headers on `/3/*` and `/v4/*` (both Cloudflare WAF and the relay origin reject missing/wrong `User-Agent` and `Origin`/`Referer` hotlinking with `403 Forbidden`).
 - **Error & retry handling:**
   - **`429 Too Many Requests` / `503 Service Unavailable`:** Always check the `Retry-After` header and retry with exponential backoff + random jitter.
   - **`404 Not Found`:** Upstream `404`s are negatively cached (`30m–6h`); do not aggressively retry `404` responses in a tight loop.

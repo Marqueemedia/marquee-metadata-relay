@@ -9,7 +9,7 @@ services:
       - /tmp
     security_opt:
       - no-new-privileges:true
-    pids_limit: 128
+    pids_limit: 256
     env_file:
       - .env
     environment:
@@ -17,6 +17,8 @@ services:
       CACHE_DB_PATH: "/data/cache.db"
       TRUST_CF_HEADER: "true"
       TRUST_XFF_HEADER: "false"
+      BLOCK_BROWSER_HOTLINK: "${BLOCK_BROWSER_HOTLINK:-true}"
+      REQUIRE_USER_AGENT_PREFIX: "${REQUIRE_USER_AGENT_PREFIX:-Marquee/}"
       LOG_JSON: "true"
       # Optional: set PUID/PGID (e.g. 99/100 for Unraid nobody:users)
       PUID: "${PUID:-1000}"
@@ -34,16 +36,24 @@ services:
 
   # Optional: Zero-port-exposure Cloudflare Tunnel for Oracle Free Tier VPS.
   # Set CLOUDFLARE_TUNNEL_TOKEN in .env and point metadata.getmarquee.org -> http://metadata-relay:8080
+  # Tip for HA: connect a second VPS running this stack to the same tunnel token for automatic failover.
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.2.0
     container_name: marquee-metadata-cloudflared
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
     depends_on:
       metadata-relay:
         condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128M
     profiles:
       - tunnel
 

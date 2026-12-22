@@ -10,10 +10,11 @@ use tracing::{debug, warn};
 
 use crate::allowlist::CanonicalRequest;
 use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
+use crate::limiter::ProviderCircuit;
 use crate::metrics::Metrics;
 use crate::upstream::{
-    UpstreamResponse, format_snippet, read_bounded_bytes, read_error_snippet,
-    validate_json_response,
+    UpstreamResponse, build_hardened_http_client, format_snippet, jittered_delay,
+    parse_retry_after_secs, read_bounded_bytes, read_error_snippet, validate_json_response,
 };
 
 /// Proactively refresh TVDB v4 JWTs after 24 days (TVDB tokens are valid ~30 days).
@@ -41,7 +42,7 @@ struct TvdbLoginData {
 
 /// Hardened upstream TVDB v4 client that manages `POST /login` JWT auth internally
 /// with singleflight login deduplication, failure backoff cooldown, compare-and-invalidate
-/// 401 refresh, and 429 retry.
+/// 401 refresh, transient connection retry, and jittered 429 cooldown.
 #[derive(Clone)]
 pub struct TvdbUpstreamClient {
     http: Client,
@@ -50,6 +51,7 @@ pub struct TvdbUpstreamClient {
     pin: Option<SecretString>,
     timeout: Duration,
     metrics: Arc<Metrics>,
+    circuit: Arc<ProviderCircuit>,
     jwt_cache: Arc<RwLock<Option<CachedJwt>>>,
     /// Serializes `/login` calls and records an optional cooldown deadline after login failures.
     login_backoff: Arc<Mutex<Option<Instant>>>,
@@ -62,18 +64,9 @@ impl TvdbUpstreamClient {
         pin: Option<SecretString>,
         timeout: Duration,
         metrics: Arc<Metrics>,
+        circuit: Arc<ProviderCircuit>,
     ) -> Result<Self> {
-        let http = Client::builder()
-            .use_rustls_tls()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(timeout)
-            .user_agent(format!(
-                "marquee-metadata-relay/{}",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .build()
-            .context("Failed to build reqwest rustls client for TVDB")?;
+        let http = build_hardened_http_client(timeout, "TVDB")?;
 
         Ok(Self {
             http,
@@ -82,9 +75,20 @@ impl TvdbUpstreamClient {
             pin: pin.filter(|p| !p.expose_secret().trim().is_empty()),
             timeout,
             metrics,
+            circuit,
             jwt_cache: Arc::new(RwLock::new(None)),
             login_backoff: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Remaining seconds until proactive TVDB JWT refresh (0 if no valid JWT is cached).
+    pub async fn jwt_expires_in_secs(&self) -> u64 {
+        let guard = self.jwt_cache.read().await;
+        guard
+            .as_ref()
+            .and_then(|c| c.expires_at.checked_duration_since(Instant::now()))
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
     }
 
     async fn cached_valid_token(&self) -> Option<String> {
@@ -118,6 +122,7 @@ impl TvdbUpstreamClient {
             .body(body_bytes)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("Upstream TVDB v4 login request failed")?;
 
         let status = resp.status();
@@ -191,8 +196,9 @@ impl TvdbUpstreamClient {
         let started = Instant::now();
         let mut refreshed_auth = false;
         let mut retried_rate_limit = false;
+        let mut retried_transient = false;
 
-        for _ in 0..3 {
+        for _ in 0..4 {
             let token = self.token().await?;
             let mut builder = self
                 .http
@@ -204,10 +210,26 @@ impl TvdbUpstreamClient {
                 builder = builder.query(&req.query_pairs);
             }
 
-            let resp = builder
-                .send()
-                .await
-                .with_context(|| format!("Upstream TVDB request failed for {}", req.upstream_path))?;
+            let resp = match builder.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let retryable = (e.is_connect() || e.is_request()) && !e.is_timeout();
+                    let safe_err = e.without_url();
+                    if retryable && !retried_transient {
+                        retried_transient = true;
+                        warn!(
+                            path = %req.upstream_path,
+                            error = %safe_err,
+                            "Transient TVDB connection error; retrying once"
+                        );
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    return Err(safe_err).with_context(|| {
+                        format!("Upstream TVDB request failed for {}", req.upstream_path)
+                    });
+                }
+            };
 
             let status = resp.status();
 
@@ -224,21 +246,17 @@ impl TvdbUpstreamClient {
 
             if status == StatusCode::TOO_MANY_REQUESTS {
                 Metrics::inc(&self.metrics.tvdb.upstream_429);
+                let retry_after = parse_retry_after_secs(&resp);
+                let delay = jittered_delay(retry_after);
+                self.circuit.record_rate_limit(delay);
                 if !retried_rate_limit {
                     retried_rate_limit = true;
-                    let retry_after = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .unwrap_or(2)
-                        .clamp(1, 10);
                     warn!(
                         path = %req.upstream_path,
-                        retry_after_secs = retry_after,
-                        "Upstream TVDB returned 429; retrying once"
+                        retry_after_ms = delay.as_millis() as u64,
+                        "Upstream TVDB returned 429; setting shared cooldown and retrying once"
                     );
-                    tokio::time::sleep(Duration::from_secs(retry_after)).await;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
             }
@@ -264,6 +282,7 @@ impl TvdbUpstreamClient {
             let body = read_bounded_bytes(resp, DEFAULT_MAX_UPSTREAM_BYTES).await?;
             validate_json_response("TVDB", status, content_type.as_deref(), &body)?;
             self.metrics.tvdb.record_latency(started.elapsed());
+            self.metrics.tvdb.record_upstream_bytes(body.len() as u64);
 
             return Ok(UpstreamResponse {
                 status_code: status.as_u16(),

@@ -1,20 +1,24 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path, RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json};
 use axum::routing::get;
+use bytes::Bytes;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio_util::task::TaskTracker;
+use tower::limit::ConcurrencyLimitLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
-use tracing::{debug, warn};
+use tracing::{debug, info_span, warn};
 use url::form_urlencoded;
 
 use crate::allowlist::{
@@ -23,11 +27,13 @@ use crate::allowlist::{
 };
 use crate::cache::{CacheStore, CacheTier, CachedEntry, unix_now};
 use crate::config::Config;
-use crate::limiter::{Limiters, extract_client_ip};
-use crate::metrics::{Metrics, ProviderMetrics};
+use crate::limiter::{DailyQuota, Limiters, ProviderCircuit, extract_client_ip};
+use crate::metrics::{CacheOutcome, Metrics, ProviderMetrics, RuntimeGauges, SwrRefreshResult};
 use crate::singleflight::{SharedSingleflight, Singleflight};
 use crate::tvdb_upstream::TvdbUpstreamClient;
-use crate::upstream::UpstreamClient;
+use crate::upstream::{UpstreamClient, classify_upstream_error};
+
+const JSON_POLICY_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderKind {
@@ -49,11 +55,27 @@ impl ProviderKind {
             Self::Tvdb => &metrics.tvdb,
         }
     }
+
+    fn circuit(self, limiters: &Limiters) -> &Arc<ProviderCircuit> {
+        match self {
+            Self::Tmdb => limiters.tmdb_circuit(),
+            Self::Tvdb => limiters.tvdb_circuit(),
+        }
+    }
+
+    fn quota(self, limiters: &Limiters) -> &Arc<DailyQuota> {
+        match self {
+            Self::Tmdb => limiters.tmdb_quota(),
+            Self::Tvdb => limiters.tvdb_quota(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum FetchError {
     Overloaded,
+    CircuitOpen(u64),
+    QuotaExceeded(u64),
     Upstream(String),
 }
 
@@ -61,6 +83,18 @@ impl From<String> for FetchError {
     fn from(s: String) -> Self {
         Self::Upstream(s)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CapacityLimits {
+    pub l1_max_bytes: u64,
+    pub l2_max_bytes: u64,
+    pub tmdb_rps_limit: u64,
+    pub tvdb_rps_limit: u64,
+    pub tmdb_inflight_limit: u64,
+    pub tvdb_inflight_limit: u64,
+    pub swr_inflight_limit: u64,
+    pub http_inflight_limit: u64,
 }
 
 #[derive(Clone)]
@@ -73,8 +107,12 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub tasks: TaskTracker,
     pub upstream_timeout: Duration,
+    pub max_concurrent_requests: usize,
+    pub capacity_limits: CapacityLimits,
     pub trust_cf_header: bool,
     pub trust_xff_header: bool,
+    pub block_browser_hotlink: bool,
+    pub require_user_agent_prefix: Option<String>,
     pub relay_auth_token: Option<SecretString>,
     pub metrics_token: Option<SecretString>,
 }
@@ -83,31 +121,8 @@ impl AppState {
     pub async fn from_config(cfg: &Config) -> anyhow::Result<Self> {
         let tasks = TaskTracker::new();
         let metrics = Arc::new(Metrics::new());
-        let cache = CacheStore::open(
-            &cfg.cache_db_path,
-            cfg.l1_max_bytes,
-            cfg.l2_max_bytes,
-        )
-        .await?;
-        let tmdb_upstream = match &cfg.tmdb_api_token {
-            Some(tok) => Some(UpstreamClient::new(
-                cfg.upstream_base_url.clone(),
-                tok.clone(),
-                cfg.upstream_timeout,
-                Arc::clone(&metrics),
-            )?),
-            None => None,
-        };
-        let tvdb_upstream = match &cfg.tvdb_api_key {
-            Some(key) => Some(TvdbUpstreamClient::new(
-                cfg.tvdb_upstream_base_url.clone(),
-                key.clone(),
-                cfg.tvdb_pin.clone(),
-                cfg.upstream_timeout,
-                Arc::clone(&metrics),
-            )?),
-            None => None,
-        };
+        let cache =
+            CacheStore::open(&cfg.cache_db_path, cfg.l1_max_bytes, cfg.l2_max_bytes).await?;
         let limiters = Limiters::new(
             cfg.upstream_rps,
             cfg.upstream_burst,
@@ -121,24 +136,64 @@ impl AppState {
             cfg.ip_hit_burst,
             cfg.ip_miss_rps,
             cfg.ip_miss_burst,
+            cfg.ip_search_rps,
+            cfg.ip_search_burst,
+            cfg.tmdb_daily_quota,
+            cfg.tvdb_daily_quota,
         );
+        let tmdb_upstream = match &cfg.tmdb_api_token {
+            Some(tok) => Some(UpstreamClient::new(
+                cfg.upstream_base_url.clone(),
+                tok.clone(),
+                cfg.upstream_timeout,
+                Arc::clone(&metrics),
+                Arc::clone(limiters.tmdb_circuit()),
+            )?),
+            None => None,
+        };
+        let tvdb_upstream = match &cfg.tvdb_api_key {
+            Some(key) => Some(TvdbUpstreamClient::new(
+                cfg.tvdb_upstream_base_url.clone(),
+                key.clone(),
+                cfg.tvdb_pin.clone(),
+                cfg.upstream_timeout,
+                Arc::clone(&metrics),
+                Arc::clone(limiters.tvdb_circuit()),
+            )?),
+            None => None,
+        };
+        let singleflight = Arc::new(Singleflight::with_tracker(tasks.clone()));
+        let capacity_limits = CapacityLimits {
+            l1_max_bytes: cfg.l1_max_bytes.max(1024 * 1024),
+            l2_max_bytes: cfg.l2_max_bytes,
+            tmdb_rps_limit: u64::from(cfg.upstream_rps.max(1)),
+            tvdb_rps_limit: u64::from(cfg.tvdb_upstream_rps.max(1)),
+            tmdb_inflight_limit: cfg.max_inflight_tmdb.max(1) as u64,
+            tvdb_inflight_limit: cfg.max_inflight_tvdb.max(1) as u64,
+            swr_inflight_limit: cfg.max_concurrent_swr.max(1) as u64,
+            http_inflight_limit: cfg.max_concurrent_requests.max(16) as u64,
+        };
         Ok(Self {
             cache,
             tmdb_upstream,
             tvdb_upstream,
             limiters,
-            singleflight: Arc::new(Singleflight::new()),
+            singleflight,
             metrics,
             tasks,
             upstream_timeout: cfg.upstream_timeout,
+            max_concurrent_requests: cfg.max_concurrent_requests,
+            capacity_limits,
             trust_cf_header: cfg.trust_cf_header,
             trust_xff_header: cfg.trust_xff_header,
+            block_browser_hotlink: cfg.block_browser_hotlink,
+            require_user_agent_prefix: cfg.require_user_agent_prefix.clone(),
             relay_auth_token: cfg.relay_auth_token.clone(),
             metrics_token: cfg.metrics_token.clone(),
         })
     }
 
-    /// Gracefully drains background SWR/touch tasks and checkpoints SQLite WAL.
+    /// Gracefully drains background SWR/singleflight tasks and checkpoints SQLite WAL.
     pub async fn shutdown(&self) {
         self.tasks.close();
         if tokio::time::timeout(Duration::from_secs(5), self.tasks.wait())
@@ -155,6 +210,23 @@ pub fn build_router(state: AppState) -> Router {
     // Allow headroom for a single 429 retry (up to 10s backoff) or TVDB login + retry.
     let request_timeout = (state.upstream_timeout.saturating_mul(2) + Duration::from_secs(12))
         .max(Duration::from_secs(25));
+    let max_concurrent = state.max_concurrent_requests.max(16);
+
+    // Custom span strips raw query strings so client `?api_key=` / `?token=` never leaks into debug logs,
+    // while attaching `cf_ray` for end-to-end Cloudflare correlation.
+    let trace_layer = TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
+        let cf_ray = req
+            .headers()
+            .get("cf-ray")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        info_span!(
+            "http_request",
+            method = %req.method(),
+            path = %req.uri().path(),
+            cf_ray = %cf_ray,
+        )
+    });
 
     Router::new()
         .route("/", get(root_info))
@@ -167,16 +239,41 @@ pub fn build_router(state: AppState) -> Router {
             StatusCode::GATEWAY_TIMEOUT,
             request_timeout,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            record_http_status_middleware,
+        ))
+        .layer(ConcurrencyLimitLayer::new(max_concurrent))
+        .layer(trace_layer)
         .with_state(state)
+}
+
+async fn record_http_status_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    let provider = {
+        let p = req.uri().path();
+        if p.starts_with("/3/") {
+            Some(ProviderKind::Tmdb)
+        } else if p.starts_with("/v4/") {
+            Some(ProviderKind::Tvdb)
+        } else {
+            None
+        }
+    };
+    let resp = next.run(req).await;
+    if let Some(kind) = provider {
+        kind.metrics(&state.metrics)
+            .record_http_status(resp.status().as_u16());
+    }
+    resp
 }
 
 async fn root_info(State(state): State<AppState>) -> impl IntoResponse {
     (
-        [(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        )],
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(json!({
             "service": "marquee-metadata-relay",
             "version": env!("CARGO_PKG_VERSION"),
@@ -201,10 +298,7 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     };
     (
         status,
-        [(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        )],
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(json!({
             "ok": db_ok,
             "db_ok": db_ok,
@@ -220,30 +314,76 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn metrics_handler(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response<Body> {
+    let client_ip = extract_client_ip(
+        &headers,
+        peer.map(|Extension(c)| c.0),
+        state.trust_cf_header,
+        state.trust_xff_header,
+    );
+    if !state.limiters.check_ip_hit(client_ip) {
+        return rate_limited_response(Limiters::jittered_retry_after(1));
+    }
+
     if let Some(ref expected) = state.metrics_token
         && !verify_bearer(&headers, expected)
     {
         return (
             StatusCode::UNAUTHORIZED,
-            [(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            )],
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         )
             .into_response();
     }
 
-    let l2_entries = state.cache.entry_count().await;
-    let l2_bytes = state.cache.db_size_bytes().await.unwrap_or(0);
-    let snap = state.metrics.snapshot(
-        state.cache.l1_entry_count(),
-        state.cache.l1_weighted_size(),
-        l2_entries,
-        l2_bytes,
-    );
+    let l2 = state.cache.cached_l2_stats().await;
+    let now = unix_now();
+    let (tmdb_inflight, tvdb_inflight, swr_active) = state.limiters.inflight_active();
+    let (ip_hit_buckets, ip_miss_buckets, ip_search_buckets) = state.limiters.ip_bucket_counts();
+    let (tmdb_daily_quota_used, tmdb_daily_quota_limit) = state.limiters.tmdb_quota().snapshot(now);
+    let (tvdb_daily_quota_used, tvdb_daily_quota_limit) = state.limiters.tvdb_quota().snapshot(now);
+    let tvdb_jwt_expires_in_secs = match &state.tvdb_upstream {
+        Some(client) => client.jwt_expires_in_secs().await,
+        None => 0,
+    };
+
+    let snap = state.metrics.snapshot(RuntimeGauges {
+        l1_entries: state.cache.l1_entry_count(),
+        l1_bytes: state.cache.l1_weighted_size(),
+        l1_capacity_bytes: state.capacity_limits.l1_max_bytes,
+        l2_entries: l2.entries,
+        l2_bytes: l2.db_size_bytes,
+        l2_capacity_bytes: state.capacity_limits.l2_max_bytes,
+        l2_freelist_bytes: l2.freelist_bytes,
+        l2_io: state.cache.io_stats_snapshot(),
+        tmdb_enabled: state.tmdb_upstream.is_some(),
+        tvdb_enabled: state.tvdb_upstream.is_some(),
+        tmdb_inflight: tmdb_inflight as u64,
+        tvdb_inflight: tvdb_inflight as u64,
+        swr_active: swr_active as u64,
+        tmdb_inflight_limit: state.capacity_limits.tmdb_inflight_limit,
+        tvdb_inflight_limit: state.capacity_limits.tvdb_inflight_limit,
+        swr_inflight_limit: state.capacity_limits.swr_inflight_limit,
+        http_inflight_limit: state.capacity_limits.http_inflight_limit,
+        tmdb_rps_limit: state.capacity_limits.tmdb_rps_limit,
+        tvdb_rps_limit: state.capacity_limits.tvdb_rps_limit,
+        singleflight_entries: state.singleflight.inflight_len() as u64,
+        pending_touches: state.cache.pending_touches_len() as u64,
+        ip_hit_buckets: ip_hit_buckets as u64,
+        ip_miss_buckets: ip_miss_buckets as u64,
+        ip_search_buckets: ip_search_buckets as u64,
+        tmdb_circuit_open: state.limiters.tmdb_circuit().is_open(),
+        tvdb_circuit_open: state.limiters.tvdb_circuit().is_open(),
+        tmdb_cooldown_active: state.limiters.tmdb_circuit().is_in_cooldown(),
+        tvdb_cooldown_active: state.limiters.tvdb_circuit().is_in_cooldown(),
+        tmdb_daily_quota_used,
+        tmdb_daily_quota_limit,
+        tvdb_daily_quota_used,
+        tvdb_daily_quota_limit,
+        tvdb_jwt_expires_in_secs,
+    });
 
     if wants_prometheus(&headers, raw_query.as_deref()) {
         return (
@@ -253,10 +393,7 @@ async fn metrics_handler(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
                 ),
-                (
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-store"),
-                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             ],
             snap.to_prometheus_text(),
         )
@@ -264,10 +401,7 @@ async fn metrics_handler(
     }
 
     (
-        [(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        )],
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(snap),
     )
         .into_response()
@@ -276,15 +410,14 @@ async fn metrics_handler(
 fn wants_prometheus(headers: &HeaderMap, raw_query: Option<&str>) -> bool {
     if let Some(qs) = raw_query {
         for (k, v) in form_urlencoded::parse(qs.as_bytes()) {
-            if k == "format" && (v.eq_ignore_ascii_case("prometheus") || v.eq_ignore_ascii_case("prom")) {
+            if k == "format"
+                && (v.eq_ignore_ascii_case("prometheus") || v.eq_ignore_ascii_case("prom"))
+            {
                 return true;
             }
         }
     }
-    if let Some(accept) = headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
         let low = accept.to_ascii_lowercase();
         if (low.contains("text/plain") || low.contains("application/openmetrics-text"))
             && !low.contains("application/json")
@@ -358,8 +491,29 @@ async fn proxy_provider(
         Metrics::inc(&pm.rejected_unavailable);
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            &format!("{} relay is not configured on this instance", provider.label()),
+            &format!(
+                "{} relay is not configured on this instance",
+                provider.label()
+            ),
         );
+    }
+
+    if state.block_browser_hotlink
+        && (headers.contains_key(header::ORIGIN) || headers.contains_key(header::REFERER))
+    {
+        Metrics::inc(&pm.rejected_forbidden);
+        return json_error(StatusCode::FORBIDDEN, "Browser hotlinking is not permitted");
+    }
+
+    if let Some(ref prefix) = state.require_user_agent_prefix {
+        let valid_ua = headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ua| ua.starts_with(prefix.as_str()));
+        if !valid_ua {
+            Metrics::inc(&pm.rejected_forbidden);
+            return json_error(StatusCode::FORBIDDEN, "Missing or invalid User-Agent");
+        }
     }
 
     let client_ip = extract_client_ip(
@@ -370,7 +524,7 @@ async fn proxy_provider(
     );
     if !state.limiters.check_ip_hit(client_ip) {
         Metrics::inc(&pm.rate_limited_hit);
-        return rate_limited_response(1);
+        return rate_limited_response(Limiters::jittered_retry_after(1));
     }
 
     let canonical_res = match provider {
@@ -389,6 +543,12 @@ async fn proxy_provider(
         }
     };
 
+    if canonical.route_family.is_high_cardinality() && !state.limiters.check_ip_search(client_ip) {
+        Metrics::inc(&pm.rate_limited_search);
+        return rate_limited_response(Limiters::jittered_retry_after(2));
+    }
+
+    let req_started = Instant::now();
     let now = unix_now();
 
     if let Some(hit) = state
@@ -407,47 +567,57 @@ async fn proxy_provider(
                     "HIT-L2"
                 }
             };
-            return build_cached_response(
+            state
+                .metrics
+                .record_route_outcome(canonical.route_family, CacheOutcome::Hit);
+            let rem_fresh = hit.entry.remaining_fresh_secs(now);
+            let resp = build_cached_response(
                 &hit.entry,
                 &canonical,
                 label,
                 false,
                 false,
                 is_private,
+                Some(rem_fresh),
                 &headers,
                 pm,
-            );
+            )
+            .await;
+            pm.record_http_duration(CacheOutcome::Hit, req_started.elapsed());
+            return resp;
         }
 
         // Stale-while-revalidate: serve stale immediately, trigger one bounded background refresh.
         Metrics::inc(&pm.hits_stale);
+        state
+            .metrics
+            .record_route_outcome(canonical.route_family, CacheOutcome::Stale);
         spawn_background_revalidate(state.clone(), provider, canonical.clone());
-        return build_cached_response(
-            &hit.entry,
-            &canonical,
-            "STALE",
-            true,
-            false,
-            is_private,
-            &headers,
-            pm,
-        );
+        let resp = build_cached_response(
+            &hit.entry, &canonical, "STALE", true, false, is_private, None, &headers, pm,
+        )
+        .await;
+        pm.record_http_duration(CacheOutcome::Stale, req_started.elapsed());
+        return resp;
     }
 
     // Cache miss — enforce stricter per-IP miss rate limit.
     if !state.limiters.check_ip_miss(client_ip) {
         Metrics::inc(&pm.rate_limited_miss);
-        return rate_limited_response(2);
+        return rate_limited_response(Limiters::jittered_retry_after(2));
     }
 
     Metrics::inc(&pm.misses);
+    state
+        .metrics
+        .record_route_outcome(canonical.route_family, CacheOutcome::Miss);
 
     let state_for_work = state.clone();
     let canonical_for_work = canonical.clone();
     let (result, coalesced) = state
         .singleflight
         .work(&canonical.cache_key, move || async move {
-            fetch_and_store(&state_for_work, provider, &canonical_for_work).await
+            fetch_and_store(&state_for_work, provider, &canonical_for_work, false).await
         })
         .await;
 
@@ -455,19 +625,13 @@ async fn proxy_provider(
         Metrics::inc(&pm.singleflight_coalesced);
     }
 
-    match result {
+    let resp = match result {
         Ok(entry) => {
             let label = if coalesced { "COALESCED" } else { "MISS" };
             build_cached_response(
-                &entry,
-                &canonical,
-                label,
-                false,
-                false,
-                is_private,
-                &headers,
-                pm,
+                &entry, &canonical, label, false, false, is_private, None, &headers, pm,
             )
+            .await
         }
         Err(fetch_err) => {
             // Stale-if-error: if an older 200 OK copy is still in SQLite, serve it instead of 502/503.
@@ -480,22 +644,34 @@ async fn proxy_provider(
                     cache_key = %canonical.cache_key,
                     "Serving STALE-IF-ERROR fallback after upstream failure"
                 );
-                return build_cached_response(
+                let resp = build_cached_response(
                     &fallback,
                     &canonical,
                     "STALE-IF-ERROR",
                     false,
                     true,
                     is_private,
+                    None,
                     &headers,
                     pm,
-                );
+                )
+                .await;
+                pm.record_http_duration(CacheOutcome::Miss, req_started.elapsed());
+                return resp;
             }
 
             match fetch_err {
                 FetchError::Overloaded => {
                     Metrics::inc(&pm.shed_overloaded);
-                    overloaded_response(2)
+                    overloaded_response(Limiters::jittered_retry_after(2))
+                }
+                FetchError::CircuitOpen(retry_after) => {
+                    Metrics::inc(&pm.circuit_open_rejections);
+                    overloaded_response(retry_after)
+                }
+                FetchError::QuotaExceeded(retry_after) => {
+                    Metrics::inc(&pm.quota_exceeded_rejections);
+                    overloaded_response(retry_after)
                 }
                 FetchError::Upstream(err) => {
                     warn!(
@@ -511,7 +687,9 @@ async fn proxy_provider(
                 }
             }
         }
-    }
+    };
+    pm.record_http_duration(CacheOutcome::Miss, req_started.elapsed());
+    resp
 }
 
 fn spawn_background_revalidate(
@@ -522,7 +700,16 @@ fn spawn_background_revalidate(
     if state.singleflight.is_inflight(&canonical.cache_key) {
         return;
     }
+    if provider.circuit(&state.limiters).check_allowed().is_err() {
+        provider
+            .metrics(&state.metrics)
+            .record_swr_refresh(SwrRefreshResult::Deferred);
+        return;
+    }
     let Some(swr_permit) = state.limiters.try_acquire_swr() else {
+        provider
+            .metrics(&state.metrics)
+            .record_swr_refresh(SwrRefreshResult::SkippedCap);
         debug!(
             provider = provider.label(),
             cache_key = %canonical.cache_key,
@@ -539,26 +726,38 @@ fn spawn_background_revalidate(
         let (res, _) = state
             .singleflight
             .work(&canonical.cache_key, move || async move {
-                fetch_and_store(&state_inner, provider, &canonical_inner).await
+                fetch_and_store(&state_inner, provider, &canonical_inner, true).await
             })
             .await;
+        let pm = provider.metrics(&state.metrics);
         match res {
-            Ok(_) => debug!(
-                provider = provider.label(),
-                cache_key = %canonical.cache_key,
-                "Background SWR refresh succeeded"
-            ),
-            Err(FetchError::Overloaded) => debug!(
-                provider = provider.label(),
-                cache_key = %canonical.cache_key,
-                "Background SWR refresh deferred due to upstream backlog"
-            ),
-            Err(FetchError::Upstream(e)) => warn!(
-                provider = provider.label(),
-                error = %e,
-                cache_key = %canonical.cache_key,
-                "Background SWR refresh failed"
-            ),
+            Ok(_) => {
+                pm.record_swr_refresh(SwrRefreshResult::Ok);
+                debug!(
+                    provider = provider.label(),
+                    cache_key = %canonical.cache_key,
+                    "Background SWR refresh succeeded"
+                );
+            }
+            Err(
+                FetchError::Overloaded | FetchError::CircuitOpen(_) | FetchError::QuotaExceeded(_),
+            ) => {
+                pm.record_swr_refresh(SwrRefreshResult::Deferred);
+                debug!(
+                    provider = provider.label(),
+                    cache_key = %canonical.cache_key,
+                    "Background SWR refresh deferred due to upstream backlog or circuit"
+                );
+            }
+            Err(FetchError::Upstream(e)) => {
+                pm.record_swr_refresh(SwrRefreshResult::Error);
+                warn!(
+                    provider = provider.label(),
+                    error = %e,
+                    cache_key = %canonical.cache_key,
+                    "Background SWR refresh failed"
+                );
+            }
         }
     });
 }
@@ -567,11 +766,30 @@ async fn fetch_and_store(
     state: &AppState,
     provider: ProviderKind,
     canonical: &CanonicalRequest,
+    is_swr: bool,
 ) -> Result<Arc<CachedEntry>, FetchError> {
     let pm = provider.metrics(&state.metrics);
-    let _permit = match provider {
-        ProviderKind::Tmdb => state.limiters.acquire_tmdb_upstream().await,
-        ProviderKind::Tvdb => state.limiters.acquire_tvdb_upstream().await,
+    let circuit = provider.circuit(&state.limiters);
+
+    if let Err(retry_secs) = circuit.check_allowed() {
+        return Err(FetchError::CircuitOpen(retry_secs));
+    }
+
+    let quota = provider.quota(&state.limiters);
+    if let Err(retry_secs) = quota.try_consume(unix_now()) {
+        warn!(
+            provider = provider.label(),
+            daily_limit = quota.limit(),
+            "Daily upstream quota exhausted; serving stale fallback or 503"
+        );
+        return Err(FetchError::QuotaExceeded(retry_secs));
+    }
+
+    let _permit = match (provider, is_swr) {
+        (ProviderKind::Tmdb, false) => state.limiters.acquire_tmdb_upstream().await,
+        (ProviderKind::Tvdb, false) => state.limiters.acquire_tvdb_upstream().await,
+        (ProviderKind::Tmdb, true) => state.limiters.acquire_tmdb_upstream_swr().await,
+        (ProviderKind::Tvdb, true) => state.limiters.acquire_tvdb_upstream_swr().await,
     }
     .ok_or(FetchError::Overloaded)?;
 
@@ -589,22 +807,36 @@ async fn fetch_and_store(
     };
 
     let upstream_resp = match upstream_res {
-        Ok(r) => r,
+        Ok(r) => {
+            circuit.record_success();
+            r
+        }
         Err(e) => {
-            Metrics::inc(&pm.upstream_errors);
+            pm.record_upstream_error(classify_upstream_error(&e));
+            if circuit.record_failure() {
+                warn!(
+                    provider = provider.label(),
+                    "Provider circuit breaker tripped open after consecutive upstream failures"
+                );
+            }
             return Err(FetchError::Upstream(e.to_string()));
         }
     };
 
     let now = unix_now();
     let effective_policy = if upstream_resp.status_code == 200 {
-        select_effective_policy(
+        let selected = select_effective_policy_async(
             provider,
-            &canonical.upstream_path,
+            canonical.upstream_path.clone(),
             canonical.policy,
-            &upstream_resp.body,
+            upstream_resp.body.clone(),
             now,
         )
+        .await;
+        if selected == CachePolicy::IMMUTABLE_7D && canonical.policy != CachePolicy::IMMUTABLE_7D {
+            Metrics::inc(&pm.immutable_7d_promotions);
+        }
+        selected
     } else {
         canonical.policy
     };
@@ -618,13 +850,14 @@ async fn fetch_and_store(
     };
 
     let entry = Arc::new(
-        CachedEntry::from_plain_json(
+        CachedEntry::from_plain_json_async(
             upstream_resp.status_code,
-            &upstream_resp.body,
+            upstream_resp.body,
             now,
             fresh_ttl,
             swr_ttl,
         )
+        .await
         .map_err(|e| FetchError::Upstream(e.to_string()))?,
     );
 
@@ -640,13 +873,14 @@ async fn fetch_and_store(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_cached_response(
-    entry: &CachedEntry,
+async fn build_cached_response(
+    entry: &Arc<CachedEntry>,
     canonical: &CanonicalRequest,
     cache_status: &'static str,
     is_stale: bool,
     is_stale_if_error: bool,
     is_private: bool,
+    remaining_fresh_secs: Option<u64>,
     req_headers: &HeaderMap,
     pm: &ProviderMetrics,
 ) -> Response<Body> {
@@ -662,6 +896,7 @@ fn build_cached_response(
         is_stale,
         is_stale_if_error,
         is_private,
+        remaining_fresh_secs,
     );
     let vary_val = if is_private {
         HeaderValue::from_static("Accept-Encoding, Authorization")
@@ -670,10 +905,11 @@ fn build_cached_response(
     };
 
     let etag = (entry.status_code == 200).then(|| entry.etag());
-    if let Some(ref tag) = etag
+    if let Some(tag) = etag
         && if_none_match_matches(req_headers, tag)
     {
         Metrics::inc(&pm.not_modified_304);
+        pm.record_response_not_modified();
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
         let headers = resp.headers_mut();
@@ -694,7 +930,7 @@ fn build_cached_response(
         // that already carry `Content-Encoding`.
         (entry.body_gzip.clone(), true)
     } else {
-        match entry.decompress_body() {
+        match CachedEntry::decompress_body_async(entry).await {
             Ok(b) => (b, false),
             Err(e) => {
                 warn!(error = %e, "Failed to decompress cached JSON payload");
@@ -702,6 +938,8 @@ fn build_cached_response(
             }
         }
     };
+
+    pm.record_response_payload(already_gzipped, body.len() as u64);
 
     let status = StatusCode::from_u16(entry.status_code).unwrap_or(StatusCode::OK);
     let mut resp = Response::new(Body::from(body));
@@ -714,7 +952,7 @@ fn build_cached_response(
     if already_gzipped {
         headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
-    if let Some(ref tag) = etag
+    if let Some(tag) = etag
         && let Ok(v) = HeaderValue::from_str(tag)
     {
         headers.insert(header::ETAG, v);
@@ -750,7 +988,12 @@ fn strip_weak_prefix(tag: &str) -> &str {
         .unwrap_or(t)
 }
 
+/// Checks whether the request accepts gzip encoding per RFC 9110 (including `*`, while
+/// honoring explicit `gzip;q=0` or `*;q=0` exclusions).
 fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut explicit_gzip: Option<bool> = None;
+    let mut wildcard_allowed: Option<bool> = None;
+
     for raw in headers.get_all(header::ACCEPT_ENCODING) {
         let Ok(val) = raw.to_str() else {
             continue;
@@ -758,9 +1001,6 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         for item in val.split(',') {
             let mut parts = item.split(';');
             let encoding = parts.next().unwrap_or("").trim();
-            if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
-                continue;
-            }
             let mut q_zero = false;
             for param in parts {
                 if let Some((k, v)) = param.split_once('=')
@@ -770,21 +1010,21 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
                     q_zero = true;
                 }
             }
-            if !q_zero {
-                return true;
+            if encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip") {
+                explicit_gzip = Some(!q_zero);
+            } else if encoding == "*" {
+                wildcard_allowed = Some(!q_zero);
             }
         }
     }
-    false
+
+    explicit_gzip.or(wildcard_allowed).unwrap_or(false)
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response<Body> {
     (
         status,
-        [(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        )],
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(json!({
             "status_code": status.as_u16(),
             "status_message": message,
@@ -819,10 +1059,15 @@ fn verify_bearer(headers: &HeaderMap, expected: &SecretString) -> bool {
     else {
         return false;
     };
-    let Some(token) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) else {
+    let bytes = raw.as_bytes();
+    if bytes.len() <= 7 || !bytes[..7].eq_ignore_ascii_case(b"bearer ") {
         return false;
-    };
-    constant_time_eq(token.trim().as_bytes(), expected.expose_secret().as_bytes())
+    }
+    let token = raw[7..].trim();
+    // Constant-time comparison on fixed-length SHA-256 digests avoids leaking token length.
+    let actual_digest = Sha256::digest(token.as_bytes());
+    let expected_digest = Sha256::digest(expected.expose_secret().as_bytes());
+    constant_time_eq(&actual_digest, &expected_digest)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -870,6 +1115,23 @@ struct TvdbEpisodesInnerData {
 #[derive(serde::Deserialize)]
 struct TvdbEpisodesMeta {
     data: Option<TvdbEpisodesInnerData>,
+}
+
+async fn select_effective_policy_async(
+    provider: ProviderKind,
+    upstream_path: String,
+    base: CachePolicy,
+    body: Bytes,
+    now_unix: i64,
+) -> CachePolicy {
+    if body.len() < JSON_POLICY_OFFLOAD_THRESHOLD_BYTES {
+        return select_effective_policy(provider, &upstream_path, base, &body, now_unix);
+    }
+    tokio::task::spawn_blocking(move || {
+        select_effective_policy(provider, &upstream_path, base, &body, now_unix)
+    })
+    .await
+    .unwrap_or(base)
 }
 
 /// Promotes older catalog movies (> 1 year since release) and ended/canceled TV shows to
@@ -973,11 +1235,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_accept_encoding_gzip_with_q_values() {
+    fn parses_accept_encoding_gzip_with_q_values_and_wildcard() {
         let mut h = HeaderMap::new();
         assert!(!accepts_gzip(&h));
 
-        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br, gzip"));
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip"),
+        );
         assert!(accepts_gzip(&h));
 
         h.insert(
@@ -991,6 +1256,19 @@ mod tests {
             HeaderValue::from_static("gzip;q=0.5"),
         );
         assert!(accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*"));
+        assert!(accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*;q=0"));
+        assert!(!accepts_gzip(&h));
+
+        // Explicit gzip;q=0 overrides wildcard *.
+        h.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0, *"),
+        );
+        assert!(!accepts_gzip(&h));
     }
 
     #[test]
@@ -1011,13 +1289,28 @@ mod tests {
     }
 
     #[test]
+    fn verify_bearer_is_case_insensitive_on_scheme() {
+        let expected = SecretString::from("my-secret-token");
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("BEARER my-secret-token"),
+        );
+        assert!(verify_bearer(&h, &expected));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert!(!verify_bearer(&h, &expected));
+    }
+
+    #[test]
     fn promotes_old_movies_and_ended_shows_to_immutable_7d_policy() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 1, 1), 10_957);
 
         let now = parse_iso_date_unix("2026-12-21").unwrap();
 
-        // Movie from 1999 -> IMMUTABLE_7D
         let old_movie = br#"{"id":550,"status":"Released","release_date":"1999-10-15"}"#;
         assert_eq!(
             select_effective_policy(
@@ -1030,7 +1323,6 @@ mod tests {
             CachePolicy::IMMUTABLE_7D
         );
 
-        // Movie from last month -> stays DETAIL_24H
         let new_movie = br#"{"id":999,"status":"Released","release_date":"2026-11-20"}"#;
         assert_eq!(
             select_effective_policy(
@@ -1043,7 +1335,6 @@ mod tests {
             CachePolicy::DETAIL_24H
         );
 
-        // Ended TMDB TV show -> IMMUTABLE_7D; Returning Series -> stays DETAIL_12H
         let ended_tv = br#"{"id":1396,"status":"Ended"}"#;
         assert_eq!(
             select_effective_policy(
@@ -1067,7 +1358,6 @@ mod tests {
             CachePolicy::DETAIL_12H
         );
 
-        // Ended TVDB extended series & episodes -> IMMUTABLE_7D
         let tvdb_ended = br#"{"data":{"id":81189,"status":{"name":"Ended"}}}"#;
         assert_eq!(
             select_effective_policy(
@@ -1079,8 +1369,7 @@ mod tests {
             ),
             CachePolicy::IMMUTABLE_7D
         );
-        let tvdb_eps_ended =
-            br#"{"data":{"series":{"status":{"name":"Ended"}},"episodes":[]}}"#;
+        let tvdb_eps_ended = br#"{"data":{"series":{"status":{"name":"Ended"}},"episodes":[]}}"#;
         assert_eq!(
             select_effective_policy(
                 ProviderKind::Tvdb,

@@ -1,0 +1,185 @@
+groups:
+  - name: marquee-metadata-relay
+    interval: 30s
+    rules:
+      - alert: MarqueeRelayDown
+        expr: up{job="marquee-metadata-relay"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Marquee metadata relay target is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for more than 1 minute."
+
+      - alert: MarqueeRelayCircuitOpen
+        expr: marquee_relay_circuit_open == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Provider circuit breaker OPEN for {{ $labels.provider }}"
+          description: "Upstream {{ $labels.provider }} failed repeatedly; relay is serving STALE-IF-ERROR / 503."
+
+      - alert: MarqueeRelayHigh5xxRate
+        expr: >
+          (
+            sum by (provider) (rate(marquee_relay_http_responses_total{status=~"502|503|504|5xx"}[5m]))
+            /
+            clamp_min(sum by (provider) (rate(marquee_relay_http_responses_total[5m])), 0.1)
+          ) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High 5xx error rate (>5%) on {{ $labels.provider }}"
+          description: "More than 5% of {{ $labels.provider }} responses are returning 5xx over the last 5 minutes."
+
+      - alert: MarqueeRelayLoadShedding
+        expr: sum by (provider) (rate(marquee_relay_shed_overloaded_total[5m])) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Relay shedding {{ $labels.provider }} misses with 503"
+          description: "Upstream concurrency/rate queue for {{ $labels.provider }} is saturated."
+
+      - alert: MarqueeRelayUpstreamQuotaNearLimit
+        expr: >
+          (
+            rate(marquee_relay_upstream_requests_total[2m])
+            /
+            clamp_min(marquee_relay_upstream_rps_limit, 1)
+          ) > 0.80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Upstream {{ $labels.provider }} RPS > 80% of configured limit"
+          description: "Cache miss rate is pushing {{ $labels.provider }} close to its upstream RPS ceiling."
+
+      - alert: MarqueeRelayDailyQuotaNearLimit
+        expr: >
+          marquee_relay_upstream_daily_quota_limit > 0
+          and (
+            marquee_relay_upstream_daily_quota_used
+            /
+            marquee_relay_upstream_daily_quota_limit
+          ) > 0.80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Daily upstream quota > 80% used for {{ $labels.provider }}"
+          description: "Relay has consumed over 80% of its configured UTC daily upstream budget for {{ $labels.provider }}."
+
+      - alert: MarqueeRelayDailyQuotaExhausted
+        expr: increase(marquee_relay_quota_exceeded_rejections_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Daily upstream quota exhausted for {{ $labels.provider }}"
+          description: "Hard daily upstream cap hit for {{ $labels.provider }}; serving STALE-IF-ERROR / 503 until UTC midnight."
+
+      - alert: MarqueeRelayUpstreamHighLatency
+        expr: >
+          histogram_quantile(
+            0.95,
+            sum by (le, provider) (rate(marquee_relay_upstream_latency_ms_bucket[5m]))
+          ) > 3000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Upstream {{ $labels.provider }} p95 latency > 3s"
+          description: "p95 upstream fetch latency for {{ $labels.provider }} has exceeded 3000ms for 5 minutes."
+
+      - alert: MarqueeRelayLowCacheHitRatio
+        expr: >
+          (
+            sum by (provider) (rate(marquee_relay_cache_events_total{result=~"hit_l1|hit_l2|stale"}[15m]))
+            /
+            clamp_min(sum by (provider) (rate(marquee_relay_cache_events_total{result=~"hit_l1|hit_l2|stale|miss"}[15m])), 1e-9)
+          ) < 0.70
+          and sum by (provider) (rate(marquee_relay_requests_total[15m])) > 1
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "Low origin cache hit ratio (<70%) for {{ $labels.provider }}"
+          description: "Check Route-Family Miss Rate panel for cache-busting query params or new client versions."
+
+      - alert: MarqueeRelayL2NearCapacity
+        expr: >
+          (
+            marquee_relay_cache_bytes{tier="l2"}
+            /
+            clamp_min(marquee_relay_cache_capacity_bytes{tier="l2"}, 1)
+          ) > 0.90
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQLite L2 cache > 90% of CACHE_MAX_BYTES"
+          description: "Consider raising CACHE_MAX_BYTES to avoid LRU eviction churn."
+
+      - alert: MarqueeRelayL2LruThrashing
+        expr: rate(marquee_relay_l2_evicted_total{reason="lru"}[1h]) * 3600 > 1000
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "Sustained SQLite L2 LRU evictions (>1000 rows/hr)"
+          description: "Active catalog exceeds CACHE_MAX_BYTES; increase L2 disk budget if disk space permits."
+
+      - alert: MarqueeRelayL2IoErrors
+        expr: increase(marquee_relay_l2_io_errors_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQLite L2 I/O errors detected ({{ $labels.op }})"
+          description: "Check container disk space, permissions, and SQLite WAL health."
+
+      - alert: MarqueeRelayHighMemoryRSS
+        expr: marquee_relay_process_resident_memory_bytes > 440401920
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Relay RSS memory above 420 MiB (82% of 512 MiB limit)"
+          description: "Check L1_MAX_BYTES and IP limiter bucket counts to avoid container OOM."
+
+      - alert: MarqueeRelayTvdbJwtExpiringSoon
+        expr: >
+          marquee_relay_provider_enabled{provider="tvdb"} == 1
+          and marquee_relay_tvdb_jwt_expires_in_seconds > 0
+          and marquee_relay_tvdb_jwt_expires_in_seconds < 172800
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TVDB v4 JWT expiring within 48 hours without proactive refresh"
+          description: "Check TVDB /login error counters and TVDB_API_KEY validity."
+
+      - alert: MarqueeRelayInvalidatorStale
+        expr: >
+          marquee_relay_invalidator_last_success_timestamp_seconds > 0
+          and (time() - marquee_relay_invalidator_last_success_timestamp_seconds) > 10800
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "Background {{ $labels.provider }} change invalidator stale (>3h)"
+          description: "Background cache invalidation has not completed cleanly in over 3 hours."
+
+      - alert: MarqueeRelayL2PruneStalled
+        expr: >
+          marquee_relay_l2_last_prune_timestamp_seconds > 0
+          and (time() - marquee_relay_l2_last_prune_timestamp_seconds) > 3600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SQLite L2 prune loop has not succeeded for >1h"
+          description: "Check maintenance logs for SQLite prune errors."

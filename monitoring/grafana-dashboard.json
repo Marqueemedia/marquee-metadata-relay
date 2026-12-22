@@ -1,0 +1,581 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus datasource scraping marquee-metadata-relay /metrics?format=prometheus",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "__requires": [
+    { "type": "grafana", "id": "grafana", "name": "Grafana", "version": "10.0.0" },
+    { "type": "datasource", "id": "prometheus", "name": "Prometheus", "version": "1.0.0" },
+    { "type": "panel", "id": "stat", "name": "Stat", "version": "" },
+    { "type": "panel", "id": "timeseries", "name": "Time series", "version": "" },
+    { "type": "panel", "id": "gauge", "name": "Gauge", "version": "" },
+    { "type": "panel", "id": "bargauge", "name": "Bar gauge", "version": "" }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Production monitoring dashboard for marquee-metadata-relay (TMDB v3 + TVDB v4 caching relay)",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Overview KPIs",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.7 },
+              { "color": "green", "value": 0.9 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(rate(marquee_relay_cache_events_total{provider=~\"$provider\",result=~\"hit_l1|hit_l2|stale\"}[5m])) / clamp_min(sum(rate(marquee_relay_cache_events_total{provider=~\"$provider\",result=~\"hit_l1|hit_l2|stale|miss\"}[5m])), 1e-9)",
+          "legendFormat": "Hit Ratio",
+          "refId": "A"
+        }
+      ],
+      "title": "Origin Cache Hit Ratio (5m)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps", "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "id": 3,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(rate(marquee_relay_requests_total{provider=~\"$provider\"}[5m]))",
+          "legendFormat": "Total RPS",
+          "refId": "A"
+        }
+      ],
+      "title": "Origin Request Rate",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 0.1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "id": 4,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(rate(marquee_relay_response_encoding_total{provider=~\"$provider\",encoding=\"not_modified\"}[5m])) / clamp_min(sum(rate(marquee_relay_response_encoding_total{provider=~\"$provider\"}[5m])), 1e-9)",
+          "legendFormat": "304 Share",
+          "refId": "A"
+        }
+      ],
+      "title": "ETag 304 Share (5m)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 367001600 },
+              { "color": "red", "value": 440401920 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "id": 5,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "marquee_relay_process_resident_memory_bytes",
+          "legendFormat": "RSS",
+          "refId": "A"
+        }
+      ],
+      "title": "Process RSS Memory",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "options": { "0": { "color": "green", "text": "CLOSED" }, "1": { "color": "red", "text": "OPEN" } }, "type": "value" }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "id": 6,
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "max(marquee_relay_circuit_open{provider=~\"$provider\"})",
+          "legendFormat": "Circuit",
+          "refId": "A"
+        }
+      ],
+      "title": "Provider Circuit Breaker",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "id": 7,
+      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "marquee_relay_uptime_seconds",
+          "legendFormat": "Uptime",
+          "refId": "A"
+        }
+      ],
+      "title": "Relay Uptime",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
+      "id": 10,
+      "title": "Inbound HTTP Traffic, Latency & Bandwidth",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "id": 11,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] } },
+      "targets": [
+        {
+          "expr": "sum by (status) (rate(marquee_relay_http_responses_total{provider=~\"$provider\"}[5m]))",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP Responses by Status Code",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "id": 12,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, cache_result) (rate(marquee_relay_http_request_duration_ms_bucket{provider=~\"$provider\"}[5m])))",
+          "legendFormat": "p95 {{cache_result}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, cache_result) (rate(marquee_relay_http_request_duration_ms_bucket{provider=~\"$provider\"}[5m])))",
+          "legendFormat": "p50 {{cache_result}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Origin HTTP Latency (p50 / p95 by Cache Outcome)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "Bps" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 14 },
+      "id": 13,
+      "targets": [
+        {
+          "expr": "sum by (encoding) (rate(marquee_relay_response_bytes_total{provider=~\"$provider\"}[5m]))",
+          "legendFormat": "egress {{encoding}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(marquee_relay_upstream_bytes_total{provider=~\"$provider\"}[5m]))",
+          "legendFormat": "upstream ingress (plain)",
+          "refId": "B"
+        }
+      ],
+      "title": "Bandwidth: Origin Egress vs. Upstream Ingress",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 14 },
+      "id": 14,
+      "targets": [
+        {
+          "expr": "sum by (encoding) (rate(marquee_relay_response_encoding_total{provider=~\"$provider\"}[5m]))",
+          "legendFormat": "{{encoding}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Response Wire Encoding Mix (gzip vs plain vs 304)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 21 },
+      "id": 20,
+      "title": "Upstream Providers (TMDB & TVDB)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.65 },
+              { "color": "red", "value": 0.85 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 22 },
+      "id": 21,
+      "targets": [
+        {
+          "expr": "rate(marquee_relay_upstream_requests_total{provider=~\"$provider\"}[1m]) / clamp_min(marquee_relay_upstream_rps_limit{provider=~\"$provider\"}, 1)",
+          "legendFormat": "{{provider}} RPS % of limit",
+          "refId": "A"
+        },
+        {
+          "expr": "(marquee_relay_upstream_daily_quota_used{provider=~\"$provider\"} / clamp_min(marquee_relay_upstream_daily_quota_limit{provider=~\"$provider\"}, 1)) and (marquee_relay_upstream_daily_quota_limit{provider=~\"$provider\"} > 0)",
+          "legendFormat": "{{provider}} daily quota %",
+          "refId": "B"
+        }
+      ],
+      "title": "Upstream Quota Utilization (% of Configured RPS)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 22 },
+      "id": 22,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, provider) (rate(marquee_relay_upstream_latency_ms_bucket{provider=~\"$provider\"}[5m])))",
+          "legendFormat": "{{provider}} p95",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, provider) (rate(marquee_relay_upstream_latency_ms_bucket{provider=~\"$provider\"}[5m])))",
+          "legendFormat": "{{provider}} p50",
+          "refId": "B"
+        }
+      ],
+      "title": "Upstream Fetch Latency (p50 / p95)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 22 },
+      "id": 23,
+      "targets": [
+        {
+          "expr": "sum by (provider, kind) (rate(marquee_relay_upstream_errors_by_kind_total{provider=~\"$provider\"}[5m])) > 0",
+          "legendFormat": "{{provider}} {{kind}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (provider) (rate(marquee_relay_upstream_status_total{provider=~\"$provider\",status=\"429\"}[5m]))",
+          "legendFormat": "{{provider}} upstream 429",
+          "refId": "B"
+        }
+      ],
+      "title": "Upstream Errors by Kind & 429s",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 },
+      "id": 30,
+      "title": "Route-Family Breakdown & Catalog TTLs",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 31 },
+      "id": 31,
+      "targets": [
+        {
+          "expr": "topk(10, sum by (provider, route) (rate(marquee_relay_route_requests_total{provider=~\"$provider\"}[5m])))",
+          "legendFormat": "{{provider}}:{{route}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Top 10 Routes by Request Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 31 },
+      "id": 32,
+      "targets": [
+        {
+          "expr": "topk(10, sum by (provider, route) (rate(marquee_relay_route_requests_total{provider=~\"$provider\",outcome=\"miss\"}[5m])))",
+          "legendFormat": "{{provider}}:{{route}} misses",
+          "refId": "A"
+        }
+      ],
+      "title": "Top 10 Routes by Cache Miss Rate",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 39 },
+      "id": 40,
+      "title": "Cache Tiers (L1 RAM / L2 SQLite), Concurrency & Rate Limits",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.75 },
+              { "color": "red", "value": 0.9 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 40 },
+      "id": 41,
+      "targets": [
+        {
+          "expr": "marquee_relay_cache_bytes / clamp_min(marquee_relay_cache_capacity_bytes, 1)",
+          "legendFormat": "{{tier}}",
+          "refId": "A"
+        }
+      ],
+      "title": "L1 / L2 Cache Utilization %",
+      "type": "bargauge"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 40 },
+      "id": 42,
+      "targets": [
+        {
+          "expr": "rate(marquee_relay_l2_evicted_total[15m]) * 900",
+          "legendFormat": "evicted {{reason}} / 15m",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(marquee_relay_immutable_7d_promotions_total{provider=~\"$provider\"}[15m]) * 900",
+          "legendFormat": "{{provider}} 7d promotions / 15m",
+          "refId": "B"
+        }
+      ],
+      "title": "SQLite L2 Evictions & 7d Catalog Promotions",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 40 },
+      "id": 43,
+      "targets": [
+        {
+          "expr": "marquee_relay_inflight_requests",
+          "legendFormat": "active {{kind}}",
+          "refId": "A"
+        },
+        {
+          "expr": "marquee_relay_singleflight_entries",
+          "legendFormat": "singleflight keys",
+          "refId": "B"
+        },
+        {
+          "expr": "marquee_relay_ip_limiter_buckets",
+          "legendFormat": "ip buckets ({{scope}})",
+          "refId": "C"
+        }
+      ],
+      "title": "In-Flight Concurrency, Singleflight & IP Buckets",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 47 },
+      "id": 50,
+      "title": "Background Workers, Invalidators & Process Health",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 48 },
+      "id": 51,
+      "targets": [
+        {
+          "expr": "sum by (provider, result) (rate(marquee_relay_swr_refreshes_total{provider=~\"$provider\"}[5m])) * 60",
+          "legendFormat": "{{provider}} {{result}} / min",
+          "refId": "A"
+        }
+      ],
+      "title": "Background SWR Refreshes",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 48 },
+      "id": 52,
+      "targets": [
+        {
+          "expr": "(time() - marquee_relay_invalidator_last_success_timestamp_seconds{provider=~\"$provider\"}) and (marquee_relay_invalidator_last_success_timestamp_seconds{provider=~\"$provider\"} > 0)",
+          "legendFormat": "{{provider}} invalidator age",
+          "refId": "A"
+        },
+        {
+          "expr": "(time() - marquee_relay_l2_last_prune_timestamp_seconds) and (marquee_relay_l2_last_prune_timestamp_seconds > 0)",
+          "legendFormat": "L2 prune age",
+          "refId": "B"
+        }
+      ],
+      "title": "Time Since Last Invalidator & Prune Success",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 48 },
+      "id": 53,
+      "targets": [
+        {
+          "expr": "marquee_relay_process_open_fds",
+          "legendFormat": "open FDs",
+          "refId": "A"
+        },
+        {
+          "expr": "marquee_relay_pending_touches",
+          "legendFormat": "pending L2 touches",
+          "refId": "B"
+        },
+        {
+          "expr": "marquee_relay_tvdb_jwt_expires_in_seconds / 86400",
+          "legendFormat": "TVDB JWT days left",
+          "refId": "C"
+        }
+      ],
+      "title": "Process FDs, Pending L2 Touches & TVDB JWT Days Left",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["marquee", "tmdb", "tvdb", "metadata-relay"],
+  "templating": {
+    "list": [
+      {
+        "allValue": "tmdb|tvdb",
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "includeAll": true,
+        "multi": true,
+        "name": "provider",
+        "options": [
+          { "selected": true, "text": "All", "value": "$__all" },
+          { "selected": false, "text": "tmdb", "value": "tmdb" },
+          { "selected": false, "text": "tvdb", "value": "tvdb" }
+        ],
+        "query": "tmdb,tvdb",
+        "type": "custom"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Marquee Metadata Relay",
+  "uid": "marquee-metadata-relay",
+  "version": 1
+}

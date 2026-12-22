@@ -9,7 +9,8 @@ use tracing::warn;
 
 use crate::allowlist::CanonicalRequest;
 use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
-use crate::metrics::Metrics;
+use crate::limiter::ProviderCircuit;
+use crate::metrics::{Metrics, UpstreamErrorKind};
 
 const ERROR_SNIPPET_MAX_BYTES: usize = 256;
 
@@ -26,6 +27,7 @@ pub struct UpstreamClient {
     token: SecretString,
     timeout: Duration,
     metrics: Arc<Metrics>,
+    circuit: Arc<ProviderCircuit>,
 }
 
 impl UpstreamClient {
@@ -34,18 +36,9 @@ impl UpstreamClient {
         token: SecretString,
         timeout: Duration,
         metrics: Arc<Metrics>,
+        circuit: Arc<ProviderCircuit>,
     ) -> Result<Self> {
-        let http = Client::builder()
-            .use_rustls_tls()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(timeout)
-            .user_agent(format!(
-                "marquee-metadata-relay/{}",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .build()
-            .context("Failed to build reqwest rustls client")?;
+        let http = build_hardened_http_client(timeout, "TMDB")?;
 
         Ok(Self {
             http,
@@ -53,6 +46,7 @@ impl UpstreamClient {
             token,
             timeout,
             metrics,
+            circuit,
         })
     }
 
@@ -74,8 +68,10 @@ impl UpstreamClient {
     pub async fn fetch(&self, req: &CanonicalRequest) -> Result<UpstreamResponse> {
         let url = format!("{}{}", self.base_url, req.upstream_path);
         let started = Instant::now();
+        let mut retried_rate_limit = false;
+        let mut retried_transient = false;
 
-        for attempt in 0..2 {
+        for _ in 0..3 {
             let mut builder = self
                 .http
                 .get(&url)
@@ -90,29 +86,42 @@ impl UpstreamClient {
                 builder = builder.query(&req.query_pairs);
             }
 
-            let resp = builder
-                .send()
-                .await
-                .with_context(|| format!("Upstream TMDB request failed for {}", req.upstream_path))?;
+            let resp = match builder.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let retryable = (e.is_connect() || e.is_request()) && !e.is_timeout();
+                    let safe_err = e.without_url();
+                    if retryable && !retried_transient {
+                        retried_transient = true;
+                        warn!(
+                            path = %req.upstream_path,
+                            error = %safe_err,
+                            "Transient TMDB connection error; retrying once"
+                        );
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    return Err(safe_err).with_context(|| {
+                        format!("Upstream TMDB request failed for {}", req.upstream_path)
+                    });
+                }
+            };
 
             let status = resp.status();
 
             if status == StatusCode::TOO_MANY_REQUESTS {
                 Metrics::inc(&self.metrics.tmdb.upstream_429);
-                if attempt == 0 {
-                    let retry_after = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .unwrap_or(2)
-                        .clamp(1, 10);
+                let retry_after = parse_retry_after_secs(&resp);
+                let delay = jittered_delay(retry_after);
+                self.circuit.record_rate_limit(delay);
+                if !retried_rate_limit {
+                    retried_rate_limit = true;
                     warn!(
                         path = %req.upstream_path,
-                        retry_after_secs = retry_after,
-                        "Upstream TMDB returned 429; retrying once"
+                        retry_after_ms = delay.as_millis() as u64,
+                        "Upstream TMDB returned 429; setting shared cooldown and retrying once"
                     );
-                    tokio::time::sleep(Duration::from_secs(retry_after)).await;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
             }
@@ -138,6 +147,7 @@ impl UpstreamClient {
             let body = read_bounded_bytes(resp, DEFAULT_MAX_UPSTREAM_BYTES).await?;
             validate_json_response("TMDB", status, content_type.as_deref(), &body)?;
             self.metrics.tmdb.record_latency(started.elapsed());
+            self.metrics.tmdb.record_upstream_bytes(body.len() as u64);
 
             return Ok(UpstreamResponse {
                 status_code: status.as_u16(),
@@ -149,7 +159,43 @@ impl UpstreamClient {
     }
 }
 
-pub(crate) async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Bytes> {
+pub(crate) fn build_hardened_http_client(timeout: Duration, label: &str) -> Result<Client> {
+    Client::builder()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        .tcp_keepalive(Duration::from_secs(60))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(16)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_while_idle(true)
+        .user_agent(format!(
+            "marquee-metadata-relay/{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .with_context(|| format!("Failed to build reqwest rustls client for {label}"))
+}
+
+pub(crate) fn parse_retry_after_secs(resp: &reqwest::Response) -> u64 {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(2)
+        .clamp(1, 10)
+}
+
+pub(crate) fn jittered_delay(base_secs: u64) -> Duration {
+    let jitter_ms = fastrand::u64(50..=500);
+    Duration::from_secs(base_secs) + Duration::from_millis(jitter_ms)
+}
+
+pub(crate) async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes> {
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
     {
@@ -157,7 +203,12 @@ pub(crate) async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: u
     }
 
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("Failed reading upstream response body")?
+    {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             bail!("Upstream response exceeded maximum size of {max_bytes} bytes");
         }
@@ -221,5 +272,35 @@ pub(crate) fn format_snippet(snippet: &str) -> String {
         String::new()
     } else {
         format!(": {snippet}")
+    }
+}
+
+/// Classifies an upstream error into a low-cardinality Grafana/Prometheus taxonomy label.
+pub fn classify_upstream_error(err: &anyhow::Error) -> UpstreamErrorKind {
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if req_err.is_timeout() {
+                return UpstreamErrorKind::Timeout;
+            }
+            if req_err.is_connect() {
+                return UpstreamErrorKind::Connect;
+            }
+        }
+    }
+    let msg = format!("{err:#}");
+    if msg.contains("exceeded maximum size") || msg.contains("too large") {
+        UpstreamErrorKind::TooLarge
+    } else if msg.contains("non-JSON") || msg.contains("Invalid TVDB v4 /login JSON") {
+        UpstreamErrorKind::InvalidJson
+    } else if msg.contains("/login") || msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+        UpstreamErrorKind::Auth
+    } else if msg.contains("returned HTTP 5") {
+        UpstreamErrorKind::Http5xx
+    } else if msg.contains("returned HTTP 4") || msg.contains("rate limited") {
+        UpstreamErrorKind::Http4xx
+    } else if msg.to_ascii_lowercase().contains("timed out") {
+        UpstreamErrorKind::Timeout
+    } else {
+        UpstreamErrorKind::Other
     }
 }

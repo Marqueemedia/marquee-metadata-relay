@@ -14,8 +14,9 @@ use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use marquee_metadata_relay::cache::{CachedEntry, unix_now};
-use marquee_metadata_relay::config::Config;
+use marquee_metadata_relay::config::{Config, DEFAULT_MAX_UPSTREAM_BYTES};
 use marquee_metadata_relay::routes::{AppState, build_router};
+use marquee_metadata_relay::tmdb_invalidator::sync_tmdb_changes_once;
 use marquee_metadata_relay::tvdb_invalidator::sync_tvdb_updates_once;
 
 fn test_config(upstream_url: String, tvdb_url: Option<String>, db_dir: &TempDir) -> Config {
@@ -41,10 +42,17 @@ fn test_config(upstream_url: String, tvdb_url: Option<String>, db_dir: &TempDir)
         max_inflight_tvdb: 16,
         max_concurrent_swr: 8,
         upstream_max_wait: Duration::from_secs(2),
+        max_concurrent_requests: 256,
         ip_hit_rps: 100,
         ip_hit_burst: 100,
         ip_miss_rps: 50,
         ip_miss_burst: 50,
+        ip_search_rps: 50,
+        ip_search_burst: 50,
+        tmdb_daily_quota: 0,
+        tvdb_daily_quota: 0,
+        block_browser_hotlink: true,
+        require_user_agent_prefix: None,
         upstream_timeout: Duration::from_secs(5),
         trust_cf_header: true,
         trust_xff_header: false,
@@ -52,6 +60,7 @@ fn test_config(upstream_url: String, tvdb_url: Option<String>, db_dir: &TempDir)
         metrics_token: None,
         prune_interval: Duration::from_secs(60),
         tvdb_sync_updates_interval: Duration::from_secs(0),
+        tmdb_sync_changes_interval: Duration::from_secs(0),
         log_json: false,
     }
 }
@@ -333,8 +342,14 @@ async fn serves_stale_while_revalidating_and_stale_if_error_on_upstream_outage()
 
     // 2. Seed a fully expired entry (past stale_until) to verify STALE-IF-ERROR fallback.
     let expired_entry = Arc::new(
-        CachedEntry::from_plain_json(200, br#"{"id":550,"title":"Fight Club"}"#, now - 10_000, 10, 10)
-            .unwrap(),
+        CachedEntry::from_plain_json(
+            200,
+            br#"{"id":550,"title":"Fight Club"}"#,
+            now - 10_000,
+            10,
+            10,
+        )
+        .unwrap(),
     );
     state
         .cache
@@ -420,7 +435,12 @@ async fn serves_stale_while_revalidating_and_stale_if_error_on_upstream_outage()
             .and_then(|v| v.to_str().ok()),
         Some("public, max-age=60, s-maxage=60")
     );
-    let fb_bytes = fallback_resp.into_body().collect().await.unwrap().to_bytes();
+    let fb_bytes = fallback_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let fb_body: Value = serde_json::from_slice(&fb_bytes).unwrap();
     assert_eq!(fb_body["title"], "Fight Club");
 }
@@ -463,13 +483,13 @@ async fn sheds_load_with_503_when_upstream_concurrency_is_saturated() {
         .await
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        resp2
-            .headers()
-            .get(http_header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok()),
-        Some("2")
-    );
+    let retry_after: u64 = resp2
+        .headers()
+        .get(http_header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .expect("503 must emit numeric Retry-After");
+    assert!((2..=5).contains(&retry_after));
 
     let (st1, _, _) = h1.await.unwrap();
     assert_eq!(st1, StatusCode::OK);
@@ -617,7 +637,12 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_updates_and_prometheus_me
     // 1. /healthz checks SQLite (`db_ok: true`) and sets Cache-Control: no-store.
     let health_resp = app
         .clone()
-        .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(health_resp.status(), StatusCode::OK);
@@ -636,8 +661,11 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_updates_and_prometheus_me
     assert_eq!(health["tvdb_enabled"], true);
 
     // 2. First TVDB series fetch logs in, handles 401 refresh, and caches.
-    let (status, cache_hdr, body) =
-        send_get(&app, "/v4/series/81189/extended?meta=translations&short=false").await;
+    let (status, cache_hdr, body) = send_get(
+        &app,
+        "/v4/series/81189/extended?meta=translations&short=false",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cache_hdr, "MISS");
     assert_eq!(body["data"]["name"], "Breaking Bad");
@@ -711,9 +739,80 @@ async fn tvdb_v4_handles_jwt_login_401_refresh_caching_updates_and_prometheus_me
             .to_vec(),
     )
     .unwrap();
+    assert!(prom_text.contains("marquee_relay_build_info{version=\""));
+    assert!(prom_text.contains("marquee_relay_process_resident_memory_bytes "));
+    assert!(prom_text.contains("marquee_relay_process_open_fds "));
+    assert!(prom_text.contains("marquee_relay_provider_enabled{provider=\"tvdb\"} 1"));
     assert!(prom_text.contains("marquee_relay_requests_total{provider=\"tvdb\"} 6"));
+    assert!(
+        prom_text
+            .contains("marquee_relay_http_responses_total{provider=\"tvdb\",status=\"2xx\"} 4")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_http_responses_total{provider=\"tvdb\",status=\"400\"} 1")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_http_responses_total{provider=\"tvdb\",status=\"404\"} 1")
+    );
+    assert!(prom_text.contains("marquee_relay_http_request_duration_ms_bucket{provider=\"tvdb\",cache_result=\"hit\",le=\"+Inf\"} 2"));
+    assert!(prom_text.contains("marquee_relay_http_request_duration_ms_bucket{provider=\"tvdb\",cache_result=\"miss\",le=\"+Inf\"} 2"));
+    assert!(prom_text.contains("marquee_relay_route_requests_total{provider=\"tvdb\",route=\"series_extended\",outcome=\"miss\"} 1"));
+    assert!(prom_text.contains("marquee_relay_route_requests_total{provider=\"tvdb\",route=\"series_extended\",outcome=\"hit\"} 1"));
+    assert!(prom_text.contains(
+        "marquee_relay_route_requests_total{provider=\"tvdb\",route=\"updates\",outcome=\"miss\"} 1"
+    ));
+    assert!(prom_text.contains(
+        "marquee_relay_route_requests_total{provider=\"tvdb\",route=\"updates\",outcome=\"hit\"} 1"
+    ));
+    assert!(
+        prom_text.contains(
+            "marquee_relay_response_encoding_total{provider=\"tvdb\",encoding=\"plain\"} 4"
+        )
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_response_bytes_total{provider=\"tvdb\",encoding=\"plain\"} ")
+    );
+    assert!(prom_text.contains("marquee_relay_upstream_bytes_total{provider=\"tvdb\"} "));
+    assert!(prom_text.contains(
+        "marquee_relay_upstream_errors_by_kind_total{provider=\"tvdb\",kind=\"timeout\"} 0"
+    ));
+    assert!(prom_text.contains("marquee_relay_upstream_rps_limit{provider=\"tvdb\"} 100"));
+    assert!(prom_text.contains("marquee_relay_inflight_limit{kind=\"tvdb\"} 16"));
+    assert!(prom_text.contains("marquee_relay_cache_capacity_bytes{tier=\"l1\"} "));
+    assert!(prom_text.contains("marquee_relay_cache_capacity_bytes{tier=\"l2\"} "));
     assert!(prom_text.contains("marquee_relay_tvdb_auth_events_total{event=\"login\"} 2"));
     assert!(prom_text.contains("marquee_relay_tvdb_auth_events_total{event=\"refresh_401\"} 1"));
+    assert!(
+        prom_text
+            .contains("marquee_relay_upstream_latency_ms_bucket{provider=\"tvdb\",le=\"+Inf\"} 2")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_rejected_total{provider=\"tvdb\",reason=\"bad_request\"} 1")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_rejected_total{provider=\"tvdb\",reason=\"not_found\"} 1")
+    );
+    assert!(
+        prom_text.contains("marquee_relay_rate_limited_total{provider=\"tvdb\",scope=\"hit\"} 0")
+    );
+    assert!(prom_text.contains("marquee_relay_circuit_open{provider=\"tvdb\"} 0"));
+    assert!(prom_text.contains("marquee_relay_provider_cooldown_active{provider=\"tvdb\"} 0"));
+    assert!(
+        prom_text.contains("marquee_relay_swr_refreshes_total{provider=\"tvdb\",result=\"ok\"} 0")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_invalidator_runs_total{provider=\"tvdb\",result=\"ok\"} 0")
+    );
+    assert!(prom_text.contains("marquee_relay_l2_evicted_total{reason=\"lru\"} 0"));
+    assert!(prom_text.contains("marquee_relay_l2_prune_runs_total{result=\"ok\"} 0"));
+    assert!(prom_text.contains("marquee_relay_l2_io_errors_total{op=\"read\"} 0"));
+    assert!(prom_text.contains("marquee_relay_cache_freelist_bytes"));
 }
 
 #[tokio::test]
@@ -795,7 +894,12 @@ async fn promotes_old_catalog_ttl_keeps_search_l1_only_and_syncs_tvdb_updates() 
     // Old movie gets IMMUTABLE_7D Cache-Control including stale-if-error=2592000.
     let movie_resp = app
         .clone()
-        .oneshot(Request::builder().uri("/3/movie/550").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/550")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(movie_resp.status(), StatusCode::OK);
@@ -804,7 +908,9 @@ async fn promotes_old_catalog_ttl_keeps_search_l1_only_and_syncs_tvdb_updates() 
             .headers()
             .get(http_header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
-        Some("public, max-age=3600, s-maxage=86400, stale-while-revalidate=2592000, stale-if-error=2592000")
+        Some(
+            "public, max-age=3600, s-maxage=86400, stale-while-revalidate=2592000, stale-if-error=2592000"
+        )
     );
     assert_eq!(state.cache.entry_count().await, 1);
 
@@ -867,10 +973,17 @@ async fn live_tvdb_relay_smoke() {
         max_inflight_tvdb: 8,
         max_concurrent_swr: 4,
         upstream_max_wait: Duration::from_secs(5),
+        max_concurrent_requests: 256,
         ip_hit_rps: 50,
         ip_hit_burst: 50,
         ip_miss_rps: 20,
         ip_miss_burst: 20,
+        ip_search_rps: 10,
+        ip_search_burst: 20,
+        tmdb_daily_quota: 0,
+        tvdb_daily_quota: 0,
+        block_browser_hotlink: true,
+        require_user_agent_prefix: None,
         upstream_timeout: Duration::from_secs(15),
         trust_cf_header: false,
         trust_xff_header: false,
@@ -878,6 +991,7 @@ async fn live_tvdb_relay_smoke() {
         metrics_token: None,
         prune_interval: Duration::from_secs(60),
         tvdb_sync_updates_interval: Duration::from_secs(0),
+        tmdb_sync_changes_interval: Duration::from_secs(0),
         log_json: false,
     };
     let state = AppState::from_config(&cfg).await.unwrap();
@@ -894,4 +1008,580 @@ async fn live_tvdb_relay_smoke() {
     let (status, _, search) = send_get(&app, "/v4/search?query=Breaking+Bad&type=series").await;
     assert_eq!(status, StatusCode::OK);
     assert!(search["data"].is_array());
+}
+
+#[tokio::test]
+async fn enforces_metrics_token_and_per_ip_rate_limits() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/movie/10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 10 })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let mut cfg = test_config(mock_server.uri(), None, &db_dir);
+    cfg.metrics_token = Some(SecretString::from("metrics-secret"));
+    cfg.ip_miss_rps = 1;
+    cfg.ip_miss_burst = 1;
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    // /metrics rejects unauthenticated requests when METRICS_TOKEN is configured.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let authed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics?format=prometheus")
+                .header(http_header::AUTHORIZATION, "BEARER metrics-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), StatusCode::OK);
+
+    // First miss succeeds; second immediate miss from same IP hits 429 + Retry-After.
+    let (s1, _, _) = send_get(&app, "/3/movie/10").await;
+    assert_eq!(s1, StatusCode::OK);
+
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(r2.headers().get(http_header::RETRY_AFTER).is_some());
+}
+
+#[tokio::test]
+async fn upstream_429_retries_once_and_circuit_breaker_short_circuits_to_stale_if_error() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    // 1. 429 followed by 200 succeeds on retry.
+    Mock::given(method("GET"))
+        .and(path("/movie/429"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/movie/429"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 429 })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // 2. Five consecutive 500s trip the circuit breaker (expect exactly 5 upstream calls).
+    Mock::given(method("GET"))
+        .and(path("/movie/500"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream down"))
+        .expect(5)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = test_config(mock_server.uri(), None, &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+
+    // Seed an expired 200 entry and an expired 404 entry in SQLite L2.
+    let now = unix_now();
+    let expired_200 = Arc::new(
+        CachedEntry::from_plain_json(
+            200,
+            br#"{"id":777,"title":"Cached Fallback"}"#,
+            now - 9000,
+            10,
+            10,
+        )
+        .unwrap(),
+    );
+    state
+        .cache
+        .put("/movie/777".to_string(), expired_200, true)
+        .await;
+
+    let expired_404 = Arc::new(
+        CachedEntry::from_plain_json(404, br#"{"status_code":34}"#, now - 9000, 10, 0).unwrap(),
+    );
+    state
+        .cache
+        .put("/movie/404".to_string(), expired_404, true)
+        .await;
+
+    let app = build_router(state.clone());
+
+    let (st_429, _, body_429) = send_get(&app, "/3/movie/429").await;
+    assert_eq!(st_429, StatusCode::OK);
+    assert_eq!(body_429["id"], 429);
+
+    // Wait out the ~1.5s shared 429 cooldown before tripping the circuit breaker.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+
+    for _ in 0..5 {
+        let (st, _, _) = send_get(&app, "/3/movie/500").await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+    }
+    assert!(state.limiters.tmdb_circuit().is_open());
+
+    // With circuit open, expired 200 falls back immediately to STALE-IF-ERROR (0 upstream calls).
+    let (st_fb, hdr_fb, body_fb) = send_get(&app, "/3/movie/777").await;
+    assert_eq!(st_fb, StatusCode::OK);
+    assert_eq!(hdr_fb, "STALE-IF-ERROR");
+    assert_eq!(body_fb["title"], "Cached Fallback");
+
+    // Expired 404 is NEVER served as STALE-IF-ERROR; returns 503 due to open circuit.
+    let (st_404, hdr_404, _) = send_get(&app, "/3/movie/404").await;
+    assert_eq!(st_404, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hdr_404, "");
+}
+
+#[tokio::test]
+async fn paginates_tvdb_updates_and_syncs_tmdb_changes_invalidator() {
+    let tmdb_mock = MockServer::start().await;
+    let tvdb_mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    // TVDB login + 2-page /updates?type=series response.
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "token": "jwt-paged" }
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    let now = unix_now();
+    Mock::given(method("GET"))
+        .and(path("/updates"))
+        .and(query_param("type", "series"))
+        .and(query_param("page", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "recordId": 100, "timeStamp": now - 300 }],
+            "links": { "next": "/updates?page=1" }
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/updates"))
+        .and(query_param("type", "series"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "recordId": 200, "timeStamp": now - 120 }],
+            "links": { "next": null }
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+
+    // TMDB /movie/changes and /tv/changes responses.
+    Mock::given(method("GET"))
+        .and(path("/movie/changes"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "id": 550 }],
+            "page": 1,
+            "total_pages": 1
+        })))
+        .expect(1)
+        .mount(&tmdb_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/tv/changes"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "id": 1396 }],
+            "page": 1,
+            "total_pages": 1
+        })))
+        .expect(1)
+        .mount(&tmdb_mock)
+        .await;
+
+    let cfg = test_config(tmdb_mock.uri(), Some(tvdb_mock.uri()), &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+
+    let mk = || {
+        Arc::new(CachedEntry::from_plain_json(200, br#"{"ok":true}"#, now, 86400, 86400).unwrap())
+    };
+    state
+        .cache
+        .put("tvdb:/series/100/extended".to_string(), mk(), true)
+        .await;
+    state
+        .cache
+        .put("tvdb:/series/200/extended".to_string(), mk(), true)
+        .await;
+    state.cache.put("/movie/550".to_string(), mk(), true).await;
+    state
+        .cache
+        .put("/movie/550?language=en-US".to_string(), mk(), true)
+        .await;
+    state.cache.put("/movie/5500".to_string(), mk(), true).await;
+    state.cache.put("/tv/1396".to_string(), mk(), true).await;
+
+    let tvdb_inv = sync_tvdb_updates_once(&state).await.unwrap();
+    assert_eq!(tvdb_inv, 2);
+    assert!(
+        state
+            .cache
+            .get("tvdb:/series/100/extended", now + 1, true)
+            .await
+            .unwrap()
+            .is_stale
+    );
+    assert!(
+        state
+            .cache
+            .get("tvdb:/series/200/extended", now + 1, true)
+            .await
+            .unwrap()
+            .is_stale
+    );
+
+    let tmdb_inv = sync_tmdb_changes_once(&state).await.unwrap();
+    assert_eq!(tmdb_inv, 3);
+    assert!(
+        state
+            .cache
+            .get("/movie/550", now + 1, true)
+            .await
+            .unwrap()
+            .is_stale
+    );
+    assert!(
+        state
+            .cache
+            .get("/movie/550?language=en-US", now + 1, true)
+            .await
+            .unwrap()
+            .is_stale
+    );
+    assert!(
+        state
+            .cache
+            .get("/tv/1396", now + 1, true)
+            .await
+            .unwrap()
+            .is_stale
+    );
+    assert!(
+        !state
+            .cache
+            .get("/movie/5500", now + 1, true)
+            .await
+            .unwrap()
+            .is_stale
+    );
+}
+
+#[tokio::test]
+async fn wildcard_accept_encoding_streams_gzip_and_oversized_upstream_is_rejected() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // Upstream response exceeding DEFAULT_MAX_UPSTREAM_BYTES.
+    let huge = format!(
+        "{{\"pad\":\"{}\"}}",
+        "x".repeat(DEFAULT_MAX_UPSTREAM_BYTES + 64)
+    );
+    Mock::given(method("GET"))
+        .and(path("/movie/9001"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(huge),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = test_config(mock_server.uri(), None, &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/configuration")
+                .header(http_header::ACCEPT_ENCODING, "*")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(http_header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+
+    let (st_huge, _, _) = send_get(&app, "/3/movie/9001").await;
+    assert_eq!(st_huge, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn enforces_method_hotlink_user_agent_search_rate_limit_and_daily_quota() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/search/movie"))
+        .and(query_param("query", "matrix"))
+        .and(query_param("primary_release_year", "1999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/movie/100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 100 })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let mut cfg = test_config(mock_server.uri(), None, &db_dir);
+    cfg.block_browser_hotlink = true;
+    cfg.require_user_agent_prefix = Some("Marquee/".to_string());
+    cfg.ip_search_rps = 1;
+    cfg.ip_search_burst = 1;
+    // Allow exactly 2 upstream TMDB calls today (1 search + 1 movie detail), then trip quota.
+    cfg.tmdb_daily_quota = 2;
+    let state = AppState::from_config(&cfg).await.unwrap();
+
+    // Seed an expired 200 entry to verify daily quota exhaustion serves STALE-IF-ERROR.
+    let now = unix_now();
+    let expired = Arc::new(
+        CachedEntry::from_plain_json(
+            200,
+            br#"{"id":200,"title":"Quota Fallback"}"#,
+            now - 9000,
+            10,
+            10,
+        )
+        .unwrap(),
+    );
+    state
+        .cache
+        .put("/movie/200".to_string(), expired, true)
+        .await;
+
+    let app = build_router(state);
+
+    // 1. POST is rejected with 405 Method Not Allowed.
+    let post_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/3/movie/100")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // 2. Browser Origin / Referer headers are rejected with 403 Forbidden.
+    let origin_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/100")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .header(http_header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
+
+    let referer_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/100")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .header(http_header::REFERER, "https://evil.example/page")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(referer_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Missing or wrong User-Agent is rejected with 403 Forbidden.
+    let bad_ua = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/100")
+                .header(http_header::USER_AGENT, "curl/8.5.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ua.status(), StatusCode::FORBIDDEN);
+
+    // 4. First search with valid Marquee/ UA and `primary_release_year=1999` succeeds
+    //    (unknown `year=` param is stripped; consumes quota 1/2 and search burst 1/1).
+    let s1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/search/movie?query=Matrix&primary_release_year=1999&year=1999")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1.status(), StatusCode::OK);
+
+    // 5. Immediate second search/discover hits stricter per-IP search 429 + Retry-After,
+    //    while normal ID lookup `/3/movie/100` STILL succeeds (consumes quota 2/2).
+    let s2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/discover/movie?sort_by=popularity.desc")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(s2.headers().get(http_header::RETRY_AFTER).is_some());
+
+    let m1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/100")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m1.status(), StatusCode::OK);
+
+    // 6. Daily quota (2/2) is now exhausted:
+    //    - Expired cached movie `/3/movie/200` serves STALE-IF-ERROR (200 OK).
+    let fb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/200")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fb.status(), StatusCode::OK);
+    assert_eq!(
+        fb.headers()
+            .get("x-marquee-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("STALE-IF-ERROR")
+    );
+
+    //    - Uncached movie `/3/movie/300` sheds with 503 + Retry-After without hitting upstream.
+    let shed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/movie/300")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(shed.headers().get(http_header::RETRY_AFTER).is_some());
+
+    // 7. Verify new Prometheus metrics reflect 403, 405, search 429, and daily quota usage/rejections.
+    let prom_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics?format=prometheus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prom_resp.status(), StatusCode::OK);
+    let prom_text = String::from_utf8(
+        prom_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom_text
+            .contains("marquee_relay_http_responses_total{provider=\"tmdb\",status=\"403\"} 3")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_http_responses_total{provider=\"tmdb\",status=\"405\"} 1")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_rejected_total{provider=\"tmdb\",reason=\"forbidden\"} 3")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_rate_limited_total{provider=\"tmdb\",scope=\"search\"} 1")
+    );
+    assert!(prom_text.contains("marquee_relay_upstream_daily_quota_used{provider=\"tmdb\"} 2"));
+    assert!(prom_text.contains("marquee_relay_upstream_daily_quota_limit{provider=\"tmdb\"} 2"));
+    assert!(
+        prom_text.contains("marquee_relay_quota_exceeded_rejections_total{provider=\"tmdb\"} 1")
+    );
 }
