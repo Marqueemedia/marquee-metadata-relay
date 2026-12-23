@@ -5,7 +5,7 @@ Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata
 ## Features
 
 - **Dual-provider strict allowlists:**
-  - **TMDB v3 (`/3/*`):** 15 read-only `GET` route patterns (18 endpoints) matching Marquee's movie/TV/discover/people usage (strips client `api_key` and unused query params, canonicalizes BCP-47 `language` tags, query parameters, and `append_to_response`).
+  - **TMDB v3 (`/3/*`):** Read-only `GET` allowlist matching Marquee's movie/TV/charts/lists/discover/people/search usage (strips client `api_key` and unused query params, canonicalizes BCP-47 `language` tags, query parameters, and `append_to_response`).
   - **TheTVDB v4 (`/v4/*`):** 6 read-only `GET` endpoints (`/languages`, `/series/{id}/extended`, `/series/{id}/episodes/{season_type}[/{lang}]`, `/search`, `/search/remoteid/{id}`, `/updates`) with server-side JWT `POST /login` management, proactive 24-day refresh, 401 auto-retry, all 8 official season types, 2–4 char language codes (including `zhtw`), and 15-minute `/updates?since=` bucketing with 90-day bounds. Never exposes `/v4/login` publicly.
 - **3-tier caching (10k–100k-user scale ready):**
   - **Tier 0:** Cloudflare Free Edge CDN + Smart Tiered Cache via `Cache-Control: public, max-age=..., s-maxage=..., stale-while-revalidate=..., stale-if-error=...` (with `s-maxage` capped to remaining origin freshness)

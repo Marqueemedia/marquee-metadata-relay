@@ -161,10 +161,13 @@ pub enum RouteFamily {
     TvdbSearch = 18,
     RemoteId = 19,
     Updates = 20,
+    MovieChart = 21,
+    TvChart = 22,
+    List = 23,
 }
 
 impl RouteFamily {
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 24;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::Configuration,
@@ -188,6 +191,9 @@ impl RouteFamily {
         Self::TvdbSearch,
         Self::RemoteId,
         Self::Updates,
+        Self::MovieChart,
+        Self::TvChart,
+        Self::List,
     ];
 
     pub const fn provider(self) -> &'static str {
@@ -196,12 +202,15 @@ impl RouteFamily {
             | Self::MovieDetail
             | Self::MovieUpcoming
             | Self::MovieRecommendations
+            | Self::MovieChart
             | Self::TvDetail
             | Self::TvSeason
             | Self::TvEpisodeGroups
             | Self::TvEpisodeGroup
             | Self::TvRecommendations
+            | Self::TvChart
             | Self::Collection
+            | Self::List
             | Self::Find
             | Self::Person
             | Self::TmdbSearch
@@ -222,12 +231,15 @@ impl RouteFamily {
             Self::MovieDetail => "movie_detail",
             Self::MovieUpcoming => "movie_upcoming",
             Self::MovieRecommendations => "movie_recommendations",
+            Self::MovieChart => "movie_chart",
             Self::TvDetail => "tv_detail",
             Self::TvSeason => "tv_season",
             Self::TvEpisodeGroups => "tv_episode_groups",
             Self::TvEpisodeGroup => "tv_episode_group",
             Self::TvRecommendations => "tv_recommendations",
+            Self::TvChart => "tv_chart",
             Self::Collection => "collection",
+            Self::List => "list",
             Self::Find => "find",
             Self::Person => "person",
             Self::TmdbSearch => "search",
@@ -290,6 +302,8 @@ const ALLOWED_SORT_BY: &[&str] = &[
     "popularity.asc",
     "primary_release_date.desc",
     "primary_release_date.asc",
+    "first_air_date.desc",
+    "first_air_date.asc",
     "vote_average.desc",
     "vote_count.desc",
 ];
@@ -340,12 +354,19 @@ pub fn canonicalize_tmdb_request(
             CachePolicy::CONFIGURATION,
             RouteFamily::Configuration,
         ),
-        ["movie", "upcoming"] => (
-            "/movie/upcoming".to_string(),
+        [
+            "movie",
+            chart @ ("popular" | "upcoming" | "top_rated" | "now_playing"),
+        ] => (
+            format!("/movie/{chart}"),
             &["language", "region", "page"],
             &[],
             CachePolicy::DISCOVER_2H,
-            RouteFamily::MovieUpcoming,
+            if *chart == "upcoming" {
+                RouteFamily::MovieUpcoming
+            } else {
+                RouteFamily::MovieChart
+            },
         ),
         ["movie", id] => {
             let id = parse_positive_i32(id, "movie id")?;
@@ -367,6 +388,16 @@ pub fn canonicalize_tmdb_request(
                 RouteFamily::MovieRecommendations,
             )
         }
+        [
+            "tv",
+            chart @ ("popular" | "top_rated" | "on_the_air" | "airing_today"),
+        ] => (
+            format!("/tv/{chart}"),
+            &["language", "page"],
+            &[],
+            CachePolicy::DISCOVER_2H,
+            RouteFamily::TvChart,
+        ),
         ["tv", "episode_group", group_id] => {
             validate_token_id(group_id, "episode group id")?;
             (
@@ -426,6 +457,16 @@ pub fn canonicalize_tmdb_request(
                 &[],
                 CachePolicy::DETAIL_24H,
                 RouteFamily::Collection,
+            )
+        }
+        ["list", id] => {
+            let id = parse_positive_i32(id, "list id")?;
+            (
+                format!("/list/{id}"),
+                &["language", "page"],
+                &[],
+                CachePolicy::DISCOVER_2H,
+                RouteFamily::List,
             )
         }
         ["find", external_id] => {
@@ -495,6 +536,23 @@ pub fn canonicalize_tmdb_request(
                 "release_date.gte",
                 "sort_by",
                 "vote_count.gte",
+                "with_companies",
+                "with_keywords",
+            ],
+            &[],
+            CachePolicy::DISCOVER_L1_2H,
+            RouteFamily::Discover,
+        ),
+        ["discover", "tv"] => (
+            "/discover/tv".to_string(),
+            &[
+                "language",
+                "include_adult",
+                "page",
+                "sort_by",
+                "vote_count.gte",
+                "with_companies",
+                "with_keywords",
             ],
             &[],
             CachePolicy::DISCOVER_L1_2H,
@@ -1017,6 +1075,7 @@ fn normalize_param(
             }
         }
         "with_release_type" => Ok(Some(normalize_release_types(trimmed)?)),
+        "with_companies" | "with_keywords" => Ok(Some(normalize_positive_id_list(key, trimmed)?)),
         "release_date.lte" | "release_date.gte" => {
             if !is_iso_date(trimmed) {
                 return Err(AllowlistError::BadRequest(format!(
@@ -1046,6 +1105,41 @@ fn normalize_param(
         }
         _ => Ok(None),
     }
+}
+
+/// Validates and canonicalizes comma-separated (AND) or pipe-separated (OR) positive integer
+/// TMDB ID lists (`with_companies`, `with_keywords`), sorting and deduplicating IDs so
+/// `420|2` and `2|420` share one cache entry while rejecting mixed delimiters or > 10 IDs.
+fn normalize_positive_id_list(key: &str, trimmed: &str) -> Result<String, AllowlistError> {
+    let has_pipe = trimmed.contains('|');
+    let has_comma = trimmed.contains(',');
+    if has_pipe && has_comma {
+        return Err(AllowlistError::BadRequest(format!(
+            "Invalid '{key}' parameter (cannot mix '|' and ',')"
+        )));
+    }
+    let sep = if has_pipe { '|' } else { ',' };
+    let mut ids = BTreeSet::new();
+    for part in trimmed.split(sep) {
+        let p = part.trim();
+        let id = parse_positive_i32(p, key)?;
+        ids.insert(id);
+        if ids.len() > 10 {
+            return Err(AllowlistError::BadRequest(format!(
+                "Too many IDs in '{key}' parameter (max 10)"
+            )));
+        }
+    }
+    if ids.is_empty() {
+        return Err(AllowlistError::BadRequest(format!(
+            "Invalid '{key}' parameter"
+        )));
+    }
+    Ok(ids
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(&sep.to_string()))
 }
 
 /// Validates and canonicalizes TMDB `with_release_type` (values `1..=6` joined by `|` OR `,`),
@@ -1574,6 +1668,114 @@ mod tests {
                 1_700_001_000
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn allows_tmdb_import_list_charts_lists_and_discover_filters() {
+        // Movie charts match before numeric /movie/{id} and accept language, region, page.
+        for chart in ["popular", "upcoming", "top_rated", "now_playing"] {
+            let req = canonicalize_tmdb_request(
+                &format!("movie/{chart}"),
+                Some("language=en-us&region=us&page=1"),
+            )
+            .unwrap();
+            assert_eq!(req.upstream_path, format!("/movie/{chart}"));
+            assert_eq!(
+                req.cache_key,
+                format!("/movie/{chart}?language=en-US&region=US")
+            );
+            assert_eq!(req.policy, CachePolicy::DISCOVER_2H);
+        }
+
+        // TV charts match before numeric /tv/{id} and accept language, page.
+        for chart in ["popular", "top_rated", "on_the_air", "airing_today"] {
+            let req = canonicalize_tmdb_request(
+                &format!("tv/{chart}"),
+                Some("language=en-US&page=2&region=US"),
+            )
+            .unwrap();
+            assert_eq!(req.upstream_path, format!("/tv/{chart}"));
+            assert_eq!(req.cache_key, format!("/tv/{chart}?language=en-US&page=2"));
+            assert_eq!(req.policy, CachePolicy::DISCOVER_2H);
+        }
+
+        // Public TMDB v3 lists validate positive numeric IDs.
+        let list_req = canonicalize_tmdb_request("list/1", Some("language=en-US&page=1")).unwrap();
+        assert_eq!(list_req.upstream_path, "/list/1");
+        assert_eq!(list_req.cache_key, "/list/1?language=en-US");
+        assert_eq!(list_req.policy, CachePolicy::DISCOVER_2H);
+        assert!(matches!(
+            canonicalize_tmdb_request("list/0", None),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tmdb_request("list/-5", None),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tmdb_request("list/abc", None),
+            Err(AllowlistError::BadRequest(_))
+        ));
+
+        // Discover movie & TV support with_companies and with_keywords with distinct cache keys.
+        let dm_420 = canonicalize_tmdb_request(
+            "discover/movie",
+            Some("language=en-US&sort_by=popularity.desc&with_companies=420"),
+        )
+        .unwrap();
+        let dm_2 = canonicalize_tmdb_request(
+            "discover/movie",
+            Some("language=en-US&sort_by=popularity.desc&with_companies=2"),
+        )
+        .unwrap();
+        let dm_kw = canonicalize_tmdb_request(
+            "discover/movie",
+            Some("language=en-US&sort_by=popularity.desc&with_keywords=9715"),
+        )
+        .unwrap();
+        let dm_unfiltered = canonicalize_tmdb_request(
+            "discover/movie",
+            Some("language=en-US&sort_by=popularity.desc"),
+        )
+        .unwrap();
+        assert_ne!(dm_420.cache_key, dm_2.cache_key);
+        assert_ne!(dm_420.cache_key, dm_kw.cache_key);
+        assert_ne!(dm_420.cache_key, dm_unfiltered.cache_key);
+        assert!(dm_420.cache_key.contains("with_companies=420"));
+        assert!(dm_kw.cache_key.contains("with_keywords=9715"));
+
+        // Pipe/comma ID lists are sorted & deduplicated while preserving OR vs AND semantics.
+        let dm_or_a =
+            canonicalize_tmdb_request("discover/movie", Some("with_companies=420|2|420")).unwrap();
+        let dm_or_b =
+            canonicalize_tmdb_request("discover/movie", Some("with_companies=2|420")).unwrap();
+        assert_eq!(dm_or_a.cache_key, dm_or_b.cache_key);
+        assert!(
+            canonicalize_tmdb_request("discover/movie", Some("with_companies=420|2,3")).is_err()
+        );
+        assert!(canonicalize_tmdb_request("discover/movie", Some("with_keywords=0")).is_err());
+        assert!(
+            canonicalize_tmdb_request(
+                "discover/movie",
+                Some("with_keywords=1,2,3,4,5,6,7,8,9,10,11")
+            )
+            .is_err()
+        );
+
+        // /3/discover/tv supports company/keyword filters and first_air_date sorting.
+        let dtv = canonicalize_tmdb_request(
+            "discover/tv",
+            Some(
+                "language=en-US&sort_by=first_air_date.desc&with_companies=420&with_keywords=9715",
+            ),
+        )
+        .unwrap();
+        assert_eq!(dtv.upstream_path, "/discover/tv");
+        assert_eq!(dtv.policy, CachePolicy::DISCOVER_L1_2H);
+        assert_eq!(
+            dtv.cache_key,
+            "/discover/tv?language=en-US&sort_by=first_air_date.desc&with_companies=420&with_keywords=9715"
         );
     }
 }

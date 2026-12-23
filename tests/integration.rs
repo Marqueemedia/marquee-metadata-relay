@@ -1585,3 +1585,175 @@ async fn enforces_method_hotlink_user_agent_search_rate_limit_and_daily_quota() 
         prom_text.contains("marquee_relay_quota_exceeded_rejections_total{provider=\"tmdb\"} 1")
     );
 }
+
+#[tokio::test]
+async fn supports_tmdb_import_list_charts_lists_and_filtered_discover() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    for chart in ["popular", "top_rated", "now_playing"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/movie/{chart}")))
+            .and(query_param("language", "en-US"))
+            .and(query_param("region", "US"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "chart": format!("movie/{chart}"),
+                "results": []
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+    }
+
+    for chart in ["popular", "top_rated", "on_the_air", "airing_today"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/tv/{chart}")))
+            .and(query_param("language", "en-US"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "chart": format!("tv/{chart}"),
+                "results": []
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/list/1"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "1",
+            "name": "The Marvel Universe",
+            "items": []
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/discover/movie"))
+        .and(query_param("language", "en-US"))
+        .and(query_param("sort_by", "popularity.desc"))
+        .and(query_param("with_companies", "420"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "filter": "company-420",
+            "results": [{ "id": 299534 }]
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/discover/movie"))
+        .and(query_param("language", "en-US"))
+        .and(query_param("sort_by", "popularity.desc"))
+        .and(query_param("with_companies", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "filter": "company-2",
+            "results": [{ "id": 109445 }]
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/discover/movie"))
+        .and(query_param("language", "en-US"))
+        .and(query_param("sort_by", "popularity.desc"))
+        .and(query_param("with_keywords", "9715"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "filter": "keyword-9715",
+            "results": [{ "id": 155 }]
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/discover/tv"))
+        .and(query_param("language", "en-US"))
+        .and(query_param("sort_by", "popularity.desc"))
+        .and(query_param("with_companies", "420"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "filter": "tv-company-420",
+            "results": [{ "id": 84958 }]
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = test_config(mock_server.uri(), None, &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    for chart in ["popular", "top_rated", "now_playing"] {
+        let (st, cache, body) =
+            send_get(&app, &format!("/3/movie/{chart}?language=en-US&region=US")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cache, "MISS");
+        assert_eq!(body["chart"], format!("movie/{chart}"));
+    }
+
+    for chart in ["popular", "top_rated", "on_the_air", "airing_today"] {
+        let (st, cache, body) = send_get(&app, &format!("/3/tv/{chart}?language=en-US")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cache, "MISS");
+        assert_eq!(body["chart"], format!("tv/{chart}"));
+    }
+
+    let (st_list, cache_list, body_list) = send_get(&app, "/3/list/1?language=en-US").await;
+    assert_eq!(st_list, StatusCode::OK);
+    assert_eq!(cache_list, "MISS");
+    assert_eq!(body_list["name"], "The Marvel Universe");
+
+    // Non-numeric / non-positive list IDs are rejected with 400.
+    let (st_bad_list, _, _) = send_get(&app, "/3/list/not-an-id").await;
+    assert_eq!(st_bad_list, StatusCode::BAD_REQUEST);
+
+    // Distinct cache keys and filtered results for with_companies=420 vs 2 vs with_keywords=9715.
+    let (st_420, cache_420, body_420) = send_get(
+        &app,
+        "/3/discover/movie?language=en-US&sort_by=popularity.desc&with_companies=420",
+    )
+    .await;
+    assert_eq!(st_420, StatusCode::OK);
+    assert_eq!(cache_420, "MISS");
+    assert_eq!(body_420["filter"], "company-420");
+
+    let (st_2, cache_2, body_2) = send_get(
+        &app,
+        "/3/discover/movie?language=en-US&sort_by=popularity.desc&with_companies=2",
+    )
+    .await;
+    assert_eq!(st_2, StatusCode::OK);
+    assert_eq!(cache_2, "MISS");
+    assert_eq!(body_2["filter"], "company-2");
+
+    // Second request to with_companies=420 hits L1 and still returns company-420.
+    let (st_420_hit, cache_420_hit, body_420_hit) = send_get(
+        &app,
+        "/3/discover/movie?with_companies=420&sort_by=popularity.desc&language=en-us",
+    )
+    .await;
+    assert_eq!(st_420_hit, StatusCode::OK);
+    assert_eq!(cache_420_hit, "HIT-L1");
+    assert_eq!(body_420_hit["filter"], "company-420");
+
+    let (st_kw, cache_kw, body_kw) = send_get(
+        &app,
+        "/3/discover/movie?language=en-US&sort_by=popularity.desc&with_keywords=9715",
+    )
+    .await;
+    assert_eq!(st_kw, StatusCode::OK);
+    assert_eq!(cache_kw, "MISS");
+    assert_eq!(body_kw["filter"], "keyword-9715");
+
+    let (st_tv, cache_tv, body_tv) = send_get(
+        &app,
+        "/3/discover/tv?language=en-US&sort_by=popularity.desc&with_companies=420",
+    )
+    .await;
+    assert_eq!(st_tv, StatusCode::OK);
+    assert_eq!(cache_tv, "MISS");
+    assert_eq!(body_tv["filter"], "tv-company-420");
+}

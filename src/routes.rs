@@ -1145,9 +1145,9 @@ fn select_effective_policy(
 ) -> CachePolicy {
     match provider {
         ProviderKind::Tmdb => {
-            if upstream_path.starts_with("/movie/")
-                && upstream_path != "/movie/upcoming"
-                && !upstream_path.ends_with("/recommendations")
+            if upstream_path
+                .strip_prefix("/movie/")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
                 && let Ok(meta) = serde_json::from_slice::<TmdbMovieMeta>(body)
             {
                 let in_progress = meta.status.as_deref().is_some_and(|s| {
@@ -1163,8 +1163,9 @@ fn select_effective_policy(
                 {
                     return CachePolicy::IMMUTABLE_7D;
                 }
-            } else if upstream_path.starts_with("/tv/")
-                && upstream_path.matches('/').count() == 2
+            } else if upstream_path
+                .strip_prefix("/tv/")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
                 && let Ok(meta) = serde_json::from_slice::<TmdbTvMeta>(body)
                 && meta.status.as_deref().is_some_and(|s| {
                     matches!(

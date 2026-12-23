@@ -82,7 +82,9 @@ Only read-only `GET` requests matching the routes below are allowed (all others 
 | `/3/configuration` | *(none)* | 24h / 24h |
 | `/3/movie/{id}` | `append_to_response` (`alternative_titles`, `credits`, `external_ids`, `release_dates`), `language` | 24h / 6h *(7d / 24h if released >1y ago)* |
 | `/3/movie/{id}/recommendations` | `language`, `page` (`1..100`) | 24h / 6h |
-| `/3/movie/upcoming` | `language`, `region`, `page` (`1..100`) | 2h / 1h |
+| `/3/movie/{popular\|upcoming\|top_rated\|now_playing}` | `language`, `region`, `page` (`1..100`) | 2h / 1h |
+| `/3/tv/{popular\|top_rated\|on_the_air\|airing_today}` | `language`, `page` (`1..100`) | 2h / 1h |
+| `/3/list/{id}` | `language`, `page` (`1..100`) | 2h / 1h |
 | `/3/tv/{id}` | `append_to_response` (`aggregate_credits`, `alternative_titles`, `content_ratings`, `credits`, `external_ids`), `language` | 12h / 4h *(7d / 24h if Ended/Canceled)* |
 | `/3/tv/{id}/season/{season}` | `language` | 12h / 4h |
 | `/3/tv/{id}/episode_groups` | `language` | 24h / 6h |
@@ -95,7 +97,8 @@ Only read-only `GET` requests matching the routes below are allowed (all others 
 | `/3/search/tv` | `query` (**required**), `language`, `include_adult`, `first_air_date_year`, `page` | 2h / 1h |
 | `/3/search/multi`, `/3/search/person` | `query` (**required**), `language`, `include_adult`, `page` | 2h / 1h |
 | `/3/trending/{all\|tv}/week` | `language`, `page` (`1..100`) | 2h / 1h |
-| `/3/discover/movie` | `language`, `region`, `include_adult`, `page`, `with_release_type`, `release_date.gte`, `release_date.lte`, `sort_by`, `vote_count.gte` | 2h / 1h |
+| `/3/discover/movie` | `language`, `region`, `include_adult`, `page`, `with_release_type`, `release_date.gte`, `release_date.lte`, `sort_by`, `vote_count.gte`, `with_companies`, `with_keywords` | 2h / 1h |
+| `/3/discover/tv` | `language`, `include_adult`, `page`, `sort_by`, `vote_count.gte`, `with_companies`, `with_keywords` | 2h / 1h |
 
 > **Note:** `append_to_response` tokens are strictly scoped per resource type. Sending a TV-only token (e.g., `content_ratings`) to `/3/movie/{id}` returns `400 Bad Request`.
 
