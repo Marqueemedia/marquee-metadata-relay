@@ -1955,7 +1955,7 @@ async fn oauth_trakt_device_code_poll_status_mapping_and_refresh() {
             "refresh_token": "trakt-rt",
             "client_id": "trakt-cid",
             "client_secret": "trakt-sec",
-            "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+            "redirect_uri": "https://metadata.getmarquee.org/oauth/trakt/callback",
             "grant_type": "refresh_token"
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2516,7 +2516,9 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
 
     Mock::given(method("POST"))
         .and(path("/oauth/device/code"))
-        .and(body_partial_json(json!({ "client_id": "mdb-cid" })))
+        .and(wiremock::matchers::body_json(
+            json!({ "client_id": "mdb-cid" }),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "device_code": "mdb-dev",
             "user_code": "MDB-123",
@@ -2530,7 +2532,8 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
 
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
-        .and(body_partial_json(json!({
+        .and(wiremock::matchers::body_json(json!({
+            "client_id": "mdb-cid",
             "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
             "device_code": "mdb-pend"
         })))
@@ -2543,7 +2546,8 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
 
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
-        .and(body_partial_json(json!({
+        .and(wiremock::matchers::body_json(json!({
+            "client_id": "mdb-cid",
             "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
             "device_code": "mdb-dev"
         })))
@@ -2558,7 +2562,8 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
 
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
-        .and(body_partial_json(json!({
+        .and(wiremock::matchers::body_json(json!({
+            "client_id": "mdb-cid",
             "grant_type": "refresh_token",
             "refresh_token": "mdb-rt-1"
         })))
@@ -2571,12 +2576,17 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
         .mount(&mock)
         .await;
 
+    // MDBList Device Code app is a public client (Client ID only, no client_secret).
     let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
     cfg.oauth.mdblist_client_id = Some("mdb-cid".to_string());
-    cfg.oauth.mdblist_client_secret = Some(SecretString::from("mdb-sec"));
+    cfg.oauth.mdblist_client_secret = None;
     cfg.oauth.mdblist_base = mock.uri();
 
     let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    let (st_prov, _, prov) = send_get(&app, "/oauth/providers").await;
+    assert_eq!(st_prov, StatusCode::OK);
+    assert_eq!(prov["mdblist"], true);
 
     let (st, _, code) = send_oauth_post(&app, "/oauth/mdblist/device/code", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -2609,4 +2619,193 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ref_ok["access_token"], "mdb-at-2");
+}
+
+#[tokio::test]
+async fn oauth_trakt_pkce_public_client_callback_poll_and_refresh() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::{Digest, Sha256};
+
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    // Public Trakt PKCE app: Client ID only, no client_secret.
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.trakt_client_id = Some("trakt-public-cid".to_string());
+    cfg.oauth.trakt_client_secret = None;
+    cfg.oauth.trakt_api_base = mock.uri();
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    // 1. Discovery reports trakt: true even without client_secret.
+    let (st_prov, _, prov) = send_get(&app, "/oauth/providers").await;
+    assert_eq!(st_prov, StatusCode::OK);
+    assert_eq!(prov["trakt"], true);
+
+    // Legacy device code endpoint still requires client_secret (503).
+    let (st_dev, _, _) = send_oauth_post(&app, "/oauth/trakt/device/code", None).await;
+    assert_eq!(st_dev, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 2. Start Trakt PKCE session (accepts empty JSON body `{}`).
+    let (st, hdrs, started) = send_oauth_post(&app, "/oauth/trakt/start", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_oauth_security_headers(&hdrs);
+    let state_tok = started["state"].as_str().unwrap().to_string();
+    let poll_secret = started["poll_secret"].as_str().unwrap().to_string();
+    assert_eq!(started["expires_in"], 300);
+    assert_eq!(started["interval"], 3);
+
+    let auth_url = url::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+    assert_eq!(auth_url.origin().ascii_serialization(), "https://trakt.tv");
+    assert_eq!(auth_url.path(), "/oauth/authorize");
+    let params: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
+    assert_eq!(
+        params.get("response_type").map(String::as_str),
+        Some("code")
+    );
+    assert_eq!(
+        params.get("client_id").map(String::as_str),
+        Some("trakt-public-cid")
+    );
+    assert_eq!(
+        params.get("redirect_uri").map(String::as_str),
+        Some("https://metadata.getmarquee.org/oauth/trakt/callback")
+    );
+    assert_eq!(
+        params.get("state").map(String::as_str),
+        Some(state_tok.as_str())
+    );
+    assert_eq!(
+        params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    let challenge = params.get("code_challenge").unwrap().clone();
+    assert!(!challenge.is_empty());
+    assert!(
+        !started["authorize_url"]
+            .as_str()
+            .unwrap()
+            .contains(&poll_secret)
+    );
+
+    // Mock Trakt /oauth/token verifying PKCE code_verifier hashes to S256 code_challenge and client_secret is omitted.
+    let expected_challenge = challenge.clone();
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(move |req: &wiremock::Request| {
+            let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+                return false;
+            };
+            if v.get("grant_type").and_then(Value::as_str) != Some("authorization_code") {
+                return false;
+            }
+            if v.get("client_secret").is_some() {
+                return false;
+            }
+            let Some(verifier) = v.get("code_verifier").and_then(Value::as_str) else {
+                return false;
+            };
+            let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+            v.get("code").and_then(Value::as_str) == Some("trakt-code-42")
+                && v.get("client_id").and_then(Value::as_str) == Some("trakt-public-cid")
+                && v.get("redirect_uri").and_then(Value::as_str)
+                    == Some("https://metadata.getmarquee.org/oauth/trakt/callback")
+                && computed == expected_challenge
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "trakt-pkce-at",
+            "refresh_token": "trakt-pkce-rt",
+            "expires_in": 7776000,
+            "created_at": 1700000500,
+            "token_type": "bearer"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // 3. Callback exchanges code server-side.
+    let cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/trakt/callback?code=trakt-code-42&state={state_tok}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::OK);
+    assert_oauth_security_headers(cb.headers());
+
+    // 4. Bad poll_secret -> 403.
+    let (st, _, _) = send_oauth_post(
+        &app,
+        "/oauth/trakt/poll",
+        Some(json!({ "state": state_tok, "poll_secret": "bad-secret" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Valid poll returns tokens + client_id once, then expired.
+    let (st, _, ok) = send_oauth_post(
+        &app,
+        "/oauth/trakt/poll",
+        Some(json!({ "state": state_tok, "poll_secret": poll_secret })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        ok,
+        json!({
+            "status": "authorized",
+            "access_token": "trakt-pkce-at",
+            "refresh_token": "trakt-pkce-rt",
+            "expires_in": 7776000,
+            "created_at": 1700000500,
+            "client_id": "trakt-public-cid"
+        })
+    );
+
+    let (st, _, exp) = send_oauth_post(
+        &app,
+        "/oauth/trakt/poll",
+        Some(json!({ "state": state_tok, "poll_secret": poll_secret })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp, json!({ "status": "expired" }));
+
+    // 6. Refresh works without client_secret and uses /oauth/trakt/callback redirect_uri.
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(wiremock::matchers::body_json(json!({
+            "refresh_token": "trakt-pkce-rt",
+            "client_id": "trakt-public-cid",
+            "redirect_uri": "https://metadata.getmarquee.org/oauth/trakt/callback",
+            "grant_type": "refresh_token"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "trakt-pkce-at-2",
+            "refresh_token": "trakt-pkce-rt-2",
+            "expires_in": 7776000,
+            "created_at": 1700000900,
+            "token_type": "bearer",
+            "scope": "public"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let (st, _, ref_ok) = send_oauth_post(
+        &app,
+        "/oauth/trakt/refresh",
+        Some(json!({ "refresh_token": "trakt-pkce-rt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ref_ok["access_token"], "trakt-pkce-at-2");
+    assert_eq!(ref_ok["refresh_token"], "trakt-pkce-rt-2");
 }

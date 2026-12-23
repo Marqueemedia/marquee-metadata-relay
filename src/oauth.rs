@@ -60,6 +60,7 @@ enum SessionState {
         access_token: String,
         refresh_token: Option<String>,
         expires_in: Option<u64>,
+        created_at: Option<u64>,
         token_type: Option<String>,
     },
 }
@@ -125,7 +126,7 @@ impl OAuthBroker {
     }
 
     fn trakt_configured(&self) -> bool {
-        self.cfg.trakt_client_id.is_some() && self.cfg.trakt_client_secret.is_some()
+        self.cfg.trakt_client_id.is_some()
     }
 
     fn tmdb_configured(&self) -> bool {
@@ -145,7 +146,7 @@ impl OAuthBroker {
     }
 
     fn mdblist_configured(&self) -> bool {
-        self.cfg.mdblist_client_id.is_some() && self.cfg.mdblist_client_secret.is_some()
+        self.cfg.mdblist_client_id.is_some()
     }
 
     fn check_start_rate(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
@@ -162,7 +163,10 @@ impl OAuthBroker {
 pub fn oauth_router(broker: OAuthBroker) -> Router {
     Router::new()
         .route("/providers", get(providers_handler))
-        // Trakt (stateless device code + refresh)
+        // Trakt (PKCE callback + poll, legacy device code when secret is set, and refresh)
+        .route("/trakt/start", post(trakt_start))
+        .route("/trakt/callback", get(trakt_callback))
+        .route("/trakt/poll", post(trakt_poll))
         .route("/trakt/device/code", post(trakt_device_code))
         .route("/trakt/device/token", post(trakt_device_token))
         .route("/trakt/refresh", post(trakt_refresh))
@@ -369,21 +373,26 @@ async fn trakt_refresh(
         );
     }
 
-    let (Some(client_id), Some(client_secret)) = (
-        broker.cfg.trakt_client_id.as_deref(),
-        broker.cfg.trakt_client_secret.as_ref(),
-    ) else {
+    let Some(client_id) = broker.cfg.trakt_client_id.as_deref() else {
         return provider_not_configured();
     };
 
     let url = format!("{}/oauth/token", broker.cfg.trakt_api_base);
-    let payload = json!({
-        "refresh_token": refresh_token,
-        "client_id": client_id,
-        "client_secret": client_secret.expose_secret(),
-        "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
-        "grant_type": "refresh_token",
-    });
+    let redirect_uri = format!("{}/oauth/trakt/callback", broker.cfg.public_base_url);
+    let mut payload = serde_json::Map::new();
+    payload.insert("refresh_token".to_string(), json!(refresh_token));
+    payload.insert("client_id".to_string(), json!(client_id));
+    if let Some(secret) = broker
+        .cfg
+        .trakt_client_secret
+        .as_ref()
+        .map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert("client_secret".to_string(), json!(secret));
+    }
+    payload.insert("redirect_uri".to_string(), json!(redirect_uri));
+    payload.insert("grant_type".to_string(), json!("refresh_token"));
     let resp = match broker
         .http
         .post(&url)
@@ -391,7 +400,7 @@ async fn trakt_refresh(
         .header(req_header::CONTENT_TYPE, "application/json")
         .header("trakt-api-version", "2")
         .header("trakt-api-key", client_id)
-        .body(payload.to_string())
+        .body(Value::Object(payload).to_string())
         .send()
         .await
     {
@@ -741,21 +750,28 @@ async fn mdblist_device_code(
     if let Err(resp) = reject_oversized_empty_body(&headers, body).await {
         return resp;
     }
-    let (Some(client_id), Some(_)) = (
-        broker.cfg.mdblist_client_id.as_deref(),
-        broker.cfg.mdblist_client_secret.as_ref(),
-    ) else {
+    let Some(client_id) = broker.cfg.mdblist_client_id.as_deref() else {
         return provider_not_configured();
     };
 
     let url = format!("{}/oauth/device/code", broker.cfg.mdblist_base);
-    let payload = json!({ "client_id": client_id });
+    let mut payload = serde_json::Map::new();
+    payload.insert("client_id".to_string(), json!(client_id));
+    if let Some(secret) = broker
+        .cfg
+        .mdblist_client_secret
+        .as_ref()
+        .map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert("client_secret".to_string(), json!(secret));
+    }
     let resp = match broker
         .http
         .post(&url)
         .header(req_header::ACCEPT, "application/json")
         .header(req_header::CONTENT_TYPE, "application/json")
-        .body(payload.to_string())
+        .body(Value::Object(payload).to_string())
         .send()
         .await
     {
@@ -794,26 +810,33 @@ async fn mdblist_device_token(
             json!({ "error": "invalid_device_code" }),
         );
     }
-    let (Some(client_id), Some(client_secret)) = (
-        broker.cfg.mdblist_client_id.as_deref(),
-        broker.cfg.mdblist_client_secret.as_ref(),
-    ) else {
+    let Some(client_id) = broker.cfg.mdblist_client_id.as_deref() else {
         return provider_not_configured();
     };
 
     let url = format!("{}/oauth/token", broker.cfg.mdblist_base);
-    let payload = json!({
-        "client_id": client_id,
-        "client_secret": client_secret.expose_secret(),
-        "device_code": code,
-        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-    });
+    let mut payload = serde_json::Map::new();
+    payload.insert("client_id".to_string(), json!(client_id));
+    if let Some(secret) = broker
+        .cfg
+        .mdblist_client_secret
+        .as_ref()
+        .map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert("client_secret".to_string(), json!(secret));
+    }
+    payload.insert("device_code".to_string(), json!(code));
+    payload.insert(
+        "grant_type".to_string(),
+        json!("urn:ietf:params:oauth:grant-type:device_code"),
+    );
     let resp = match broker
         .http
         .post(&url)
         .header(req_header::ACCEPT, "application/json")
         .header(req_header::CONTENT_TYPE, "application/json")
-        .body(payload.to_string())
+        .body(Value::Object(payload).to_string())
         .send()
         .await
     {
@@ -888,26 +911,30 @@ async fn mdblist_refresh(
             json!({ "error": "invalid_refresh_token" }),
         );
     }
-    let (Some(client_id), Some(client_secret)) = (
-        broker.cfg.mdblist_client_id.as_deref(),
-        broker.cfg.mdblist_client_secret.as_ref(),
-    ) else {
+    let Some(client_id) = broker.cfg.mdblist_client_id.as_deref() else {
         return provider_not_configured();
     };
 
     let url = format!("{}/oauth/token", broker.cfg.mdblist_base);
-    let payload = json!({
-        "client_id": client_id,
-        "client_secret": client_secret.expose_secret(),
-        "refresh_token": refresh_token,
-        "grant_type": "refresh_token",
-    });
+    let mut payload = serde_json::Map::new();
+    payload.insert("client_id".to_string(), json!(client_id));
+    if let Some(secret) = broker
+        .cfg
+        .mdblist_client_secret
+        .as_ref()
+        .map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert("client_secret".to_string(), json!(secret));
+    }
+    payload.insert("refresh_token".to_string(), json!(refresh_token));
+    payload.insert("grant_type".to_string(), json!("refresh_token"));
     let resp = match broker
         .http
         .post(&url)
         .header(req_header::ACCEPT, "application/json")
         .header(req_header::CONTENT_TYPE, "application/json")
-        .body(payload.to_string())
+        .body(Value::Object(payload).to_string())
         .send()
         .await
     {
@@ -939,6 +966,7 @@ async fn mdblist_refresh(
 
 #[derive(Clone, Copy)]
 enum SessionProvider {
+    Trakt,
     Anilist,
     Mal,
 }
@@ -946,10 +974,20 @@ enum SessionProvider {
 impl SessionProvider {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Trakt => "trakt",
             Self::Anilist => "anilist",
             Self::Mal => "mal",
         }
     }
+}
+
+async fn trakt_start(
+    State(broker): State<OAuthBroker>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response<Body> {
+    session_start(broker, SessionProvider::Trakt, peer, headers, body).await
 }
 
 async fn anilist_start(
@@ -985,6 +1023,12 @@ async fn session_start(
     }
 
     let client_id = match provider {
+        SessionProvider::Trakt => {
+            if !broker.trakt_configured() {
+                return provider_not_configured();
+            }
+            broker.cfg.trakt_client_id.as_deref().unwrap()
+        }
         SessionProvider::Anilist => {
             if !broker.anilist_configured() {
                 return provider_not_configured();
@@ -1012,7 +1056,7 @@ async fn session_start(
         );
     };
     let code_verifier = match provider {
-        SessionProvider::Mal => match random_pkce_verifier(64) {
+        SessionProvider::Trakt | SessionProvider::Mal => match random_pkce_verifier(64) {
             Ok(v) => Some(v),
             Err(_) => {
                 return oauth_json(
@@ -1058,6 +1102,21 @@ async fn session_start(
     );
     let mut ser = form_urlencoded::Serializer::new(String::new());
     let authorize_url = match provider {
+        SessionProvider::Trakt => {
+            let verifier = code_verifier.as_deref().unwrap_or("");
+            let challenge = URL_SAFE_NO_PAD.encode(sha256_bytes(verifier.as_bytes()));
+            ser.append_pair("response_type", "code");
+            ser.append_pair("client_id", client_id);
+            ser.append_pair("redirect_uri", &redirect_uri);
+            ser.append_pair("state", &state_token);
+            ser.append_pair("code_challenge", &challenge);
+            ser.append_pair("code_challenge_method", "S256");
+            format!(
+                "{}/oauth/authorize?{}",
+                broker.cfg.trakt_auth_base,
+                ser.finish()
+            )
+        }
         SessionProvider::Anilist => {
             ser.append_pair("client_id", client_id);
             ser.append_pair("redirect_uri", &redirect_uri);
@@ -1096,6 +1155,15 @@ async fn session_start(
             "interval": 3,
         }),
     )
+}
+
+async fn trakt_callback(
+    State(broker): State<OAuthBroker>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response<Body> {
+    session_callback(broker, SessionProvider::Trakt, peer, headers, raw_query).await
 }
 
 async fn anilist_callback(
@@ -1190,6 +1258,39 @@ async fn session_callback(
     );
 
     let exchange_resp = match provider {
+        SessionProvider::Trakt => {
+            let Some(client_id) = broker.cfg.trakt_client_id.as_deref() else {
+                return oauth_html(StatusCode::SERVICE_UNAVAILABLE, HTML_OAUTH_ERROR);
+            };
+            let url = format!("{}/oauth/token", broker.cfg.trakt_api_base);
+            let mut payload = serde_json::Map::new();
+            payload.insert("code".to_string(), json!(auth_code));
+            payload.insert("client_id".to_string(), json!(client_id));
+            if let Some(secret) = broker
+                .cfg
+                .trakt_client_secret
+                .as_ref()
+                .map(|s| s.expose_secret().trim())
+                .filter(|s| !s.is_empty())
+            {
+                payload.insert("client_secret".to_string(), json!(secret));
+            }
+            payload.insert("redirect_uri".to_string(), json!(redirect_uri));
+            payload.insert("grant_type".to_string(), json!("authorization_code"));
+            if let Some(ref verifier) = code_verifier {
+                payload.insert("code_verifier".to_string(), json!(verifier));
+            }
+            broker
+                .http
+                .post(&url)
+                .header(req_header::ACCEPT, "application/json")
+                .header(req_header::CONTENT_TYPE, "application/json")
+                .header("trakt-api-version", "2")
+                .header("trakt-api-key", client_id)
+                .body(Value::Object(payload).to_string())
+                .send()
+                .await
+        }
         SessionProvider::Anilist => {
             let (Some(client_id), Some(client_secret)) = (
                 broker.cfg.anilist_client_id.as_deref(),
@@ -1297,6 +1398,7 @@ async fn session_callback(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let expires_in = v.get("expires_in").and_then(Value::as_u64);
+    let created_at = v.get("created_at").and_then(Value::as_u64);
     let token_type = v
         .get("token_type")
         .and_then(Value::as_str)
@@ -1313,6 +1415,7 @@ async fn session_callback(
                     access_token,
                     refresh_token,
                     expires_in,
+                    created_at,
                     token_type,
                 },
                 expires_at: Instant::now() + OAUTH_COMPLETED_TTL,
@@ -1327,6 +1430,15 @@ async fn session_callback(
 struct SessionPollBody {
     state: String,
     poll_secret: String,
+}
+
+async fn trakt_poll(
+    State(broker): State<OAuthBroker>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response<Body> {
+    session_poll(broker, SessionProvider::Trakt, peer, headers, body).await
 }
 
 async fn anilist_poll(
@@ -1358,6 +1470,7 @@ async fn session_poll(
         return oauth_rate_limited(2);
     }
     let configured = match provider {
+        SessionProvider::Trakt => broker.trakt_configured(),
         SessionProvider::Anilist => broker.anilist_configured(),
         SessionProvider::Mal => broker.mal_configured(),
     };
@@ -1414,17 +1527,31 @@ async fn session_poll(
                     access_token,
                     refresh_token,
                     expires_in,
+                    created_at,
                     token_type,
-                } => oauth_json(
-                    StatusCode::OK,
-                    json!({
-                        "status": "authorized",
-                        "access_token": access_token,
-                        "refresh_token": refresh_token,
-                        "expires_in": expires_in,
-                        "token_type": token_type,
-                    }),
-                ),
+                } => match provider {
+                    SessionProvider::Trakt => oauth_json(
+                        StatusCode::OK,
+                        json!({
+                            "status": "authorized",
+                            "access_token": access_token,
+                            "refresh_token": refresh_token,
+                            "expires_in": expires_in,
+                            "created_at": created_at,
+                            "client_id": broker.cfg.trakt_client_id,
+                        }),
+                    ),
+                    SessionProvider::Anilist | SessionProvider::Mal => oauth_json(
+                        StatusCode::OK,
+                        json!({
+                            "status": "authorized",
+                            "access_token": access_token,
+                            "refresh_token": refresh_token,
+                            "expires_in": expires_in,
+                            "token_type": token_type,
+                        }),
+                    ),
+                },
                 _ => oauth_json(StatusCode::OK, json!({ "status": "expired" })),
             }
         }

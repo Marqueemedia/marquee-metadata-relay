@@ -31,6 +31,7 @@ pub struct OAuthConfig {
     pub poll_rpm: u32,
     /// Overridable upstream bases (defaults to production provider URLs; overridable in tests).
     pub trakt_api_base: String,
+    pub trakt_auth_base: String,
     pub tmdb_v4_api_base: String,
     pub tmdb_auth_base: String,
     pub simkl_api_base: String,
@@ -56,6 +57,7 @@ impl Default for OAuthConfig {
             start_rpm: 30,
             poll_rpm: 60,
             trakt_api_base: "https://api.trakt.tv".to_string(),
+            trakt_auth_base: "https://trakt.tv".to_string(),
             tmdb_v4_api_base: "https://api.themoviedb.org/4".to_string(),
             tmdb_auth_base: "https://www.themoviedb.org".to_string(),
             simkl_api_base: "https://api.simkl.com".to_string(),
