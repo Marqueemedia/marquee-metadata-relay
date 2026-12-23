@@ -53,10 +53,12 @@ async fn main() -> Result<()> {
                 _ = maint_cancel.cancelled() => break,
                 _ = fast_ticker.tick() => {
                     maint_state.limiters.retain_recent();
+                    maint_state.oauth.cleanup();
                     maint_state.cache.flush_pending_touches().await;
                 }
                 _ = prune_ticker.tick() => {
                     maint_state.limiters.retain_recent();
+                    maint_state.oauth.cleanup();
                     maint_state.cache.flush_pending_touches().await;
                     if let Err(e) = maint_state.cache.prune(unix_now()).await {
                         warn!(error = %e, "L2 cache prune failed");

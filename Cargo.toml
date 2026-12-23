@@ -9,9 +9,11 @@ description = "Caching, rate-limited TMDB v3 and TheTVDB v4 metadata proxy relay
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 bytes = "1"
 fastrand = "2"
 flate2 = "1"
+getrandom = "0.3"
 governor = "0.10"
 http = "1"
 moka = { version = "0.12", features = ["future"] }

@@ -7,7 +7,113 @@ use secrecy::SecretString;
 
 pub const DEFAULT_TMDB_UPSTREAM_URL: &str = "https://api.themoviedb.org/3";
 pub const DEFAULT_TVDB_UPSTREAM_URL: &str = "https://api4.thetvdb.com/v4";
+pub const DEFAULT_OAUTH_BASE_URL: &str = "https://metadata.getmarquee.org";
 pub const DEFAULT_MAX_UPSTREAM_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+
+#[derive(Debug, Clone)]
+pub struct OAuthConfig {
+    /// Public base URL used for OAuth redirect/callback URLs (default `https://metadata.getmarquee.org`).
+    pub public_base_url: String,
+    /// TMDB v4 Read Access Token (falls back to `TMDB_API_TOKEN` when it is a v4 JWT bearer).
+    pub tmdb_v4_read_token: Option<SecretString>,
+    pub trakt_client_id: Option<String>,
+    pub trakt_client_secret: Option<SecretString>,
+    pub simkl_client_id: Option<String>,
+    pub anilist_client_id: Option<String>,
+    pub anilist_client_secret: Option<SecretString>,
+    pub mal_client_id: Option<String>,
+    pub mal_client_secret: Option<SecretString>,
+    pub mdblist_client_id: Option<String>,
+    pub mdblist_client_secret: Option<SecretString>,
+    /// Per-IP rate limit (req/min) for `/oauth/*/start`, `/device/code`, `/refresh`.
+    pub start_rpm: u32,
+    /// Per-IP rate limit (req/min) for `/oauth/*/poll`, `/device/token`, `/callback`, `/providers`.
+    pub poll_rpm: u32,
+    /// Overridable upstream bases (defaults to production provider URLs; overridable in tests).
+    pub trakt_api_base: String,
+    pub tmdb_v4_api_base: String,
+    pub tmdb_auth_base: String,
+    pub simkl_api_base: String,
+    pub anilist_base: String,
+    pub mal_base: String,
+    pub mdblist_base: String,
+}
+
+impl Default for OAuthConfig {
+    fn default() -> Self {
+        Self {
+            public_base_url: DEFAULT_OAUTH_BASE_URL.to_string(),
+            tmdb_v4_read_token: None,
+            trakt_client_id: None,
+            trakt_client_secret: None,
+            simkl_client_id: None,
+            anilist_client_id: None,
+            anilist_client_secret: None,
+            mal_client_id: None,
+            mal_client_secret: None,
+            mdblist_client_id: None,
+            mdblist_client_secret: None,
+            start_rpm: 30,
+            poll_rpm: 60,
+            trakt_api_base: "https://api.trakt.tv".to_string(),
+            tmdb_v4_api_base: "https://api.themoviedb.org/4".to_string(),
+            tmdb_auth_base: "https://www.themoviedb.org".to_string(),
+            simkl_api_base: "https://api.simkl.com".to_string(),
+            anilist_base: "https://anilist.co".to_string(),
+            mal_base: "https://myanimelist.net".to_string(),
+            mdblist_base: "https://mdblist.com".to_string(),
+        }
+    }
+}
+
+impl OAuthConfig {
+    pub fn from_env(tmdb_api_token: Option<&SecretString>) -> Result<Self> {
+        use secrecy::ExposeSecret;
+
+        let public_base_url = env_or("OAUTH_BASE_URL", DEFAULT_OAUTH_BASE_URL)
+            .trim_end_matches('/')
+            .to_string();
+
+        // Reuse TMDB_API_TOKEN as TMDB v4 Read Access Token if TMDB_V4_READ_TOKEN is unset and
+        // TMDB_API_TOKEN looks like a JWT v4 bearer token.
+        let tmdb_v4_read_token = opt_secret_env("TMDB_V4_READ_TOKEN").or_else(|| {
+            tmdb_api_token.and_then(|tok| {
+                let raw = tok.expose_secret().trim();
+                let stripped =
+                    if raw.len() > 7 && raw.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+                        raw[7..].trim()
+                    } else {
+                        raw
+                    };
+                if stripped.len() > 60 && stripped.contains('.') {
+                    Some(SecretString::from(stripped.to_string()))
+                } else {
+                    None
+                }
+            })
+        });
+
+        let start_rpm = parse_env("OAUTH_START_RPM", 30u32)?.max(1);
+        let poll_rpm = parse_env("OAUTH_POLL_RPM", 60u32)?.max(1);
+
+        Ok(Self {
+            public_base_url,
+            tmdb_v4_read_token,
+            trakt_client_id: opt_str_env("TRAKT_CLIENT_ID"),
+            trakt_client_secret: opt_secret_env("TRAKT_CLIENT_SECRET"),
+            simkl_client_id: opt_str_env("SIMKL_CLIENT_ID"),
+            anilist_client_id: opt_str_env("ANILIST_CLIENT_ID"),
+            anilist_client_secret: opt_secret_env("ANILIST_CLIENT_SECRET"),
+            mal_client_id: opt_str_env("MAL_CLIENT_ID"),
+            mal_client_secret: opt_secret_env("MAL_CLIENT_SECRET"),
+            mdblist_client_id: opt_str_env("MDBLIST_CLIENT_ID"),
+            mdblist_client_secret: opt_secret_env("MDBLIST_CLIENT_SECRET"),
+            start_rpm,
+            poll_rpm,
+            ..Self::default()
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -83,6 +189,8 @@ pub struct Config {
     pub tvdb_sync_updates_interval: Duration,
     /// Interval between background TMDB `/movie/changes` & `/tv/changes` invalidation polls (0 = disabled).
     pub tmdb_sync_changes_interval: Duration,
+    /// OAuth broker configuration for `/oauth/*` endpoints.
+    pub oauth: OAuthConfig,
     /// Whether to emit JSON logs instead of human-readable logs.
     pub log_json: bool,
 }
@@ -143,6 +251,7 @@ impl Config {
         let relay_auth_token = opt_secret_env("RELAY_AUTH_TOKEN")
             .or_else(|| opt_secret_env("MARQUEE_METADATA_RELAY_TOKEN"));
         let metrics_token = opt_secret_env("METRICS_TOKEN");
+        let oauth = OAuthConfig::from_env(tmdb_api_token.as_ref())?;
 
         Ok(Self {
             bind_addr,
@@ -181,6 +290,7 @@ impl Config {
             prune_interval: Duration::from_secs(prune_interval_secs.max(10)),
             tvdb_sync_updates_interval: Duration::from_secs(tvdb_sync_updates_secs),
             tmdb_sync_changes_interval: Duration::from_secs(tmdb_sync_changes_secs),
+            oauth,
             log_json,
         })
     }

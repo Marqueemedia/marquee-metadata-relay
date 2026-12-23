@@ -3,6 +3,7 @@ pub mod cache;
 pub mod config;
 pub mod limiter;
 pub mod metrics;
+pub mod oauth;
 pub mod routes;
 pub mod singleflight;
 pub mod tmdb_invalidator;

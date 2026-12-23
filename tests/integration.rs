@@ -14,7 +14,7 @@ use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use marquee_metadata_relay::cache::{CachedEntry, unix_now};
-use marquee_metadata_relay::config::{Config, DEFAULT_MAX_UPSTREAM_BYTES};
+use marquee_metadata_relay::config::{Config, DEFAULT_MAX_UPSTREAM_BYTES, OAuthConfig};
 use marquee_metadata_relay::routes::{AppState, build_router};
 use marquee_metadata_relay::tmdb_invalidator::sync_tmdb_changes_once;
 use marquee_metadata_relay::tvdb_invalidator::sync_tvdb_updates_once;
@@ -62,6 +62,7 @@ fn test_config(upstream_url: String, tvdb_url: Option<String>, db_dir: &TempDir)
         tvdb_sync_updates_interval: Duration::from_secs(0),
         tmdb_sync_changes_interval: Duration::from_secs(0),
         log_json: false,
+        oauth: OAuthConfig::default(),
     }
 }
 
@@ -993,6 +994,7 @@ async fn live_tvdb_relay_smoke() {
         tvdb_sync_updates_interval: Duration::from_secs(0),
         tmdb_sync_changes_interval: Duration::from_secs(0),
         log_json: false,
+        oauth: OAuthConfig::default(),
     };
     let state = AppState::from_config(&cfg).await.unwrap();
     let app = build_router(state);
@@ -1756,4 +1758,855 @@ async fn supports_tmdb_import_list_charts_lists_and_filtered_discover() {
     assert_eq!(st_tv, StatusCode::OK);
     assert_eq!(cache_tv, "MISS");
     assert_eq!(body_tv["filter"], "tv-company-420");
+}
+
+fn assert_oauth_security_headers(headers: &axum::http::HeaderMap) {
+    assert_eq!(
+        headers
+            .get(http_header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers
+            .get(http_header::PRAGMA)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+}
+
+async fn send_oauth_post(
+    app: &axum::Router,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method("POST").uri(uri);
+    let req_body = if let Some(val) = body {
+        builder = builder.header(http_header::CONTENT_TYPE, "application/json");
+        Body::from(serde_json::to_vec(&val).unwrap())
+    } else {
+        Body::empty()
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(req_body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, json_body)
+}
+
+#[tokio::test]
+async fn oauth_providers_discovery_unconfigured_and_body_guards() {
+    let db_dir = TempDir::new().unwrap();
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.trakt_client_id = Some("trakt-id".to_string());
+    cfg.oauth.trakt_client_secret = Some(SecretString::from("trakt-secret"));
+    cfg.oauth.simkl_client_id = Some("simkl-id".to_string());
+    // tmdb, anilist, mal, mdblist left unconfigured
+
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/providers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_oauth_security_headers(resp.headers());
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "trakt": true,
+            "tmdb": false,
+            "simkl": true,
+            "anilist": false,
+            "mal": false,
+            "mdblist": false,
+        })
+    );
+
+    // Unconfigured provider returns 503 {"error":"provider_not_configured"}.
+    let (st, hdrs, uncfg_body) = send_oauth_post(&app, "/oauth/mdblist/device/code", None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_oauth_security_headers(&hdrs);
+    assert_eq!(uncfg_body["error"], "provider_not_configured");
+
+    // Non-JSON POST to endpoint expecting JSON returns 400.
+    let bad_ct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/trakt/device/token")
+                .header(http_header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("device_code=abc"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), StatusCode::BAD_REQUEST);
+    assert_oauth_security_headers(bad_ct.headers());
+
+    // Request body > 4 KiB returns 413.
+    let big_body = format!(r#"{{"device_code":"{}"}}"#, "a".repeat(5000));
+    let too_big = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/trakt/device/token")
+                .header(http_header::CONTENT_TYPE, "application/json")
+                .body(Body::from(big_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_oauth_security_headers(too_big.headers());
+}
+
+#[tokio::test]
+async fn oauth_trakt_device_code_poll_status_mapping_and_refresh() {
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/code"))
+        .and(body_partial_json(json!({ "client_id": "trakt-cid" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-123",
+            "user_code": "ABCD-1234",
+            "verification_url": "https://trakt.tv/activate",
+            "expires_in": 600,
+            "interval": 5
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/token"))
+        .and(body_partial_json(json!({
+            "code": "dev-pending",
+            "client_id": "trakt-cid",
+            "client_secret": "trakt-sec"
+        })))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/token"))
+        .and(body_partial_json(json!({ "code": "dev-slow" })))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/token"))
+        .and(body_partial_json(json!({ "code": "dev-expired" })))
+        .respond_with(ResponseTemplate::new(410))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/token"))
+        .and(body_partial_json(json!({ "code": "dev-ok" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "trakt-at",
+            "refresh_token": "trakt-rt",
+            "expires_in": 7776000,
+            "created_at": 1700000000,
+            "token_type": "bearer",
+            "scope": "public"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_partial_json(json!({
+            "refresh_token": "trakt-rt",
+            "client_id": "trakt-cid",
+            "client_secret": "trakt-sec",
+            "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+            "grant_type": "refresh_token"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "trakt-at-2",
+            "refresh_token": "trakt-rt-2",
+            "expires_in": 7776000,
+            "created_at": 1700000100,
+            "token_type": "bearer",
+            "scope": "public"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_partial_json(json!({ "refresh_token": "bad-rt" })))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.trakt_client_id = Some("trakt-cid".to_string());
+    cfg.oauth.trakt_client_secret = Some(SecretString::from("trakt-sec"));
+    cfg.oauth.trakt_api_base = mock.uri();
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    let (st, hdrs, code) = send_oauth_post(&app, "/oauth/trakt/device/code", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_oauth_security_headers(&hdrs);
+    assert_eq!(code["user_code"], "ABCD-1234");
+
+    let (st, _, pend) = send_oauth_post(
+        &app,
+        "/oauth/trakt/device/token",
+        Some(json!({ "device_code": "dev-pending" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pend, json!({ "status": "pending" }));
+
+    let (st, _, slow) = send_oauth_post(
+        &app,
+        "/oauth/trakt/device/token",
+        Some(json!({ "device_code": "dev-slow" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(slow, json!({ "status": "slow_down" }));
+
+    let (st, _, exp) = send_oauth_post(
+        &app,
+        "/oauth/trakt/device/token",
+        Some(json!({ "device_code": "dev-expired" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        exp,
+        json!({ "status": "denied_or_expired", "upstream_status": 410 })
+    );
+
+    let (st, _, ok) = send_oauth_post(
+        &app,
+        "/oauth/trakt/device/token",
+        Some(json!({ "device_code": "dev-ok" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok["status"], "authorized");
+    assert_eq!(ok["access_token"], "trakt-at");
+    assert_eq!(ok["refresh_token"], "trakt-rt");
+
+    let (st, _, ref_ok) = send_oauth_post(
+        &app,
+        "/oauth/trakt/refresh",
+        Some(json!({ "refresh_token": "trakt-rt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ref_ok["access_token"], "trakt-at-2");
+
+    let (st, _, _) = send_oauth_post(
+        &app,
+        "/oauth/trakt/refresh",
+        Some(json!({ "refresh_token": "bad-rt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn oauth_tmdb_v4_start_done_html_and_poll() {
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/4/auth/request_token"))
+        .and(header("authorization", "Bearer tmdb-v4-read-tok"))
+        .and(body_partial_json(json!({
+            "redirect_to": "https://metadata.getmarquee.org/oauth/tmdb/done"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "request_token": "req-tok-xyz"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/4/auth/access_token"))
+        .and(body_partial_json(json!({ "request_token": "req-pending" })))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "success": false,
+            "status_code": 33,
+            "status_message": "Unable to generate access token: user has not approved."
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/4/auth/access_token"))
+        .and(body_partial_json(json!({ "request_token": "req-tok-xyz" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "access_token": "tmdb-user-at",
+            "account_id": "acct-999"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.tmdb_v4_read_token = Some(SecretString::from("tmdb-v4-read-tok"));
+    cfg.oauth.tmdb_v4_api_base = format!("{}/4", mock.uri());
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    let (st, hdrs, started) = send_oauth_post(&app, "/oauth/tmdb/start", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_oauth_security_headers(&hdrs);
+    assert_eq!(started["request_token"], "req-tok-xyz");
+    assert_eq!(
+        started["authorize_url"],
+        "https://www.themoviedb.org/auth/access?request_token=req-tok-xyz"
+    );
+
+    // Static done HTML page: strict CSP, zero query-param reflection.
+    let done = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/tmdb/done?xss=%3Cscript%3Ealert(1)%3C/script%3E")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::OK);
+    assert_oauth_security_headers(done.headers());
+    assert_eq!(
+        done.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; style-src 'unsafe-inline'")
+    );
+    let html = String::from_utf8(
+        done.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("TMDB account approved"));
+    assert!(!html.contains("alert(1)"));
+
+    let (st, _, pend) = send_oauth_post(
+        &app,
+        "/oauth/tmdb/poll",
+        Some(json!({ "request_token": "req-pending" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pend, json!({ "status": "pending" }));
+
+    let (st, _, ok) = send_oauth_post(
+        &app,
+        "/oauth/tmdb/poll",
+        Some(json!({ "request_token": "req-tok-xyz" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        ok,
+        json!({
+            "status": "authorized",
+            "access_token": "tmdb-user-at",
+            "account_id": "acct-999"
+        })
+    );
+}
+
+#[tokio::test]
+async fn oauth_simkl_pin_start_and_poll() {
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/oauth/pin"))
+        .and(query_param("client_id", "simkl-cid"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_code": "ZYX98",
+            "verification_url": "https://simkl.com/pin",
+            "expires_in": 900,
+            "interval": 5
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/oauth/pin/PEND1"))
+        .and(query_param("client_id", "simkl-cid"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "KO",
+            "message": "Authorization pending"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/oauth/pin/ZYX98"))
+        .and(query_param("client_id", "simkl-cid"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "OK",
+            "access_token": "simkl-at-777"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/oauth/pin/OLD99"))
+        .and(query_param("client_id", "simkl-cid"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "KO",
+            "message": "Code expired"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.simkl_client_id = Some("simkl-cid".to_string());
+    cfg.oauth.simkl_api_base = mock.uri();
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    let (st, hdrs, started) = send_oauth_post(&app, "/oauth/simkl/pin/start", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_oauth_security_headers(&hdrs);
+    assert_eq!(started["user_code"], "ZYX98");
+
+    // Invalid user_code is rejected with 400.
+    let (st, _, _) = send_oauth_post(
+        &app,
+        "/oauth/simkl/pin/poll",
+        Some(json!({ "user_code": "../bad" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, pend) = send_oauth_post(
+        &app,
+        "/oauth/simkl/pin/poll",
+        Some(json!({ "user_code": "PEND1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pend, json!({ "status": "pending" }));
+
+    let (st, _, ok) = send_oauth_post(
+        &app,
+        "/oauth/simkl/pin/poll",
+        Some(json!({ "user_code": "ZYX98" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        ok,
+        json!({ "status": "authorized", "access_token": "simkl-at-777" })
+    );
+
+    let (st, _, exp) = send_oauth_post(
+        &app,
+        "/oauth/simkl/pin/poll",
+        Some(json!({ "user_code": "OLD99" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp, json!({ "status": "expired" }));
+}
+
+#[tokio::test]
+async fn oauth_anilist_callback_poll_secret_and_one_time_delivery() {
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api/v2/oauth/token"))
+        .and(body_partial_json(json!({
+            "grant_type": "authorization_code",
+            "client_id": "ani-cid",
+            "client_secret": "ani-sec",
+            "redirect_uri": "https://metadata.getmarquee.org/oauth/anilist/callback",
+            "code": "ani-auth-code"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ani-at-123",
+            "expires_in": 31536000,
+            "token_type": "Bearer"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.anilist_client_id = Some("ani-cid".to_string());
+    cfg.oauth.anilist_client_secret = Some(SecretString::from("ani-sec"));
+    cfg.oauth.anilist_base = mock.uri();
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    // 1. Start session
+    let (st, hdrs, started) = send_oauth_post(&app, "/oauth/anilist/start", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_oauth_security_headers(&hdrs);
+    let state_tok = started["state"].as_str().unwrap().to_string();
+    let poll_secret = started["poll_secret"].as_str().unwrap().to_string();
+    let auth_url = started["authorize_url"].as_str().unwrap();
+    assert!(auth_url.contains("client_id=ani-cid"));
+    assert!(auth_url.contains(&format!("state={state_tok}")));
+    assert!(!auth_url.contains(&poll_secret)); // poll_secret never touches browser URL
+
+    // 2. Poll before callback -> pending
+    let (st, _, pend) = send_oauth_post(
+        &app,
+        "/oauth/anilist/poll",
+        Some(json!({ "state": state_tok, "poll_secret": poll_secret })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pend, json!({ "status": "pending" }));
+
+    // 3. Wrong poll_secret -> 403
+    let (st, _, wrong) = send_oauth_post(
+        &app,
+        "/oauth/anilist/poll",
+        Some(json!({ "state": state_tok, "poll_secret": "wrong-secret" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(wrong["error"], "invalid_poll_secret");
+
+    // 4. Browser callback exchanges code server-side
+    let cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/anilist/callback?code=ani-auth-code&state={state_tok}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::OK);
+    assert_oauth_security_headers(cb.headers());
+
+    // 5. First poll -> authorized (one-time delivery)
+    let (st, _, ok) = send_oauth_post(
+        &app,
+        "/oauth/anilist/poll",
+        Some(json!({ "state": state_tok, "poll_secret": poll_secret })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok["status"], "authorized");
+    assert_eq!(ok["access_token"], "ani-at-123");
+    assert_eq!(ok["expires_in"], 31536000);
+
+    // 6. Second poll -> expired (immediately deleted on first delivery)
+    let (st, _, second) = send_oauth_post(
+        &app,
+        "/oauth/anilist/poll",
+        Some(json!({ "state": state_tok, "poll_secret": poll_secret })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(second, json!({ "status": "expired" }));
+}
+
+#[tokio::test]
+async fn oauth_mal_plain_pkce_callback_denied_and_refresh() {
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.mal_client_id = Some("mal-cid".to_string());
+    cfg.oauth.mal_client_secret = Some(SecretString::from("mal-sec"));
+    cfg.oauth.mal_base = mock.uri();
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    // 1. Start session and extract code_challenge (= plain code_verifier) from authorize_url
+    let (st, _, started) = send_oauth_post(&app, "/oauth/mal/start", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let state_tok = started["state"].as_str().unwrap().to_string();
+    let poll_secret = started["poll_secret"].as_str().unwrap().to_string();
+    let auth_url = url::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+    let params: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
+    assert_eq!(
+        params.get("code_challenge_method").map(String::as_str),
+        Some("plain")
+    );
+    let verifier = params.get("code_challenge").unwrap().clone();
+    assert_eq!(verifier.len(), 64);
+
+    // Mock MAL token endpoint verifying form-urlencoded code_verifier matches plain code_challenge.
+    let expected_verifier_pair = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("code_verifier", &verifier)
+        .finish();
+    Mock::given(method("POST"))
+        .and(path("/v1/oauth2/token"))
+        .and(wiremock::matchers::body_string_contains(
+            "grant_type=authorization_code",
+        ))
+        .and(wiremock::matchers::body_string_contains("code=mal-code-99"))
+        .and(wiremock::matchers::body_string_contains(
+            expected_verifier_pair,
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mal-at-1",
+            "refresh_token": "mal-rt-1",
+            "expires_in": 2678400,
+            "token_type": "Bearer"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // 2. Callback exchanges code with form-urlencoded PKCE verifier
+    let cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/mal/callback?code=mal-code-99&state={state_tok}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::OK);
+
+    // 3. Poll returns authorized tokens once, then expired
+    let (st, _, ok) = send_oauth_post(
+        &app,
+        "/oauth/mal/poll",
+        Some(json!({ "state": state_tok, "poll_secret": poll_secret })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok["status"], "authorized");
+    assert_eq!(ok["access_token"], "mal-at-1");
+    assert_eq!(ok["refresh_token"], "mal-rt-1");
+
+    let (st, _, exp) = send_oauth_post(
+        &app,
+        "/oauth/mal/poll",
+        Some(json!({ "state": state_tok, "poll_secret": poll_secret })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exp, json!({ "status": "expired" }));
+
+    // 4. Denied callback flow
+    let (st, _, started2) = send_oauth_post(&app, "/oauth/mal/start", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let state2 = started2["state"].as_str().unwrap().to_string();
+    let secret2 = started2["poll_secret"].as_str().unwrap().to_string();
+    let denied_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/oauth/mal/callback?error=access_denied&state={state2}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_cb.status(), StatusCode::OK);
+
+    let (st, _, denied_poll) = send_oauth_post(
+        &app,
+        "/oauth/mal/poll",
+        Some(json!({ "state": state2, "poll_secret": secret2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(denied_poll, json!({ "status": "denied" }));
+
+    // 5. Stateless MAL refresh
+    Mock::given(method("POST"))
+        .and(path("/v1/oauth2/token"))
+        .and(wiremock::matchers::body_string_contains(
+            "grant_type=refresh_token",
+        ))
+        .and(wiremock::matchers::body_string_contains(
+            "refresh_token=mal-rt-1",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mal-at-2",
+            "refresh_token": "mal-rt-2",
+            "expires_in": 2678400,
+            "token_type": "Bearer"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let (st, _, refreshed) = send_oauth_post(
+        &app,
+        "/oauth/mal/refresh",
+        Some(json!({ "refresh_token": "mal-rt-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(refreshed["access_token"], "mal-at-2");
+    assert_eq!(refreshed["refresh_token"], "mal-rt-2");
+}
+
+#[tokio::test]
+async fn oauth_mdblist_device_code_poll_and_refresh() {
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/device/code"))
+        .and(body_partial_json(json!({ "client_id": "mdb-cid" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "mdb-dev",
+            "user_code": "MDB-123",
+            "verification_uri": "https://mdblist.com/device",
+            "expires_in": 600,
+            "interval": 5
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_partial_json(json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": "mdb-pend"
+        })))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "authorization_pending"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_partial_json(json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": "mdb-dev"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mdb-at-1",
+            "refresh_token": "mdb-rt-1",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_partial_json(json!({
+            "grant_type": "refresh_token",
+            "refresh_token": "mdb-rt-1"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mdb-at-2",
+            "refresh_token": "mdb-rt-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.mdblist_client_id = Some("mdb-cid".to_string());
+    cfg.oauth.mdblist_client_secret = Some(SecretString::from("mdb-sec"));
+    cfg.oauth.mdblist_base = mock.uri();
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    let (st, _, code) = send_oauth_post(&app, "/oauth/mdblist/device/code", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(code["user_code"], "MDB-123");
+
+    let (st, _, pend) = send_oauth_post(
+        &app,
+        "/oauth/mdblist/device/token",
+        Some(json!({ "device_code": "mdb-pend" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pend, json!({ "status": "pending" }));
+
+    let (st, _, ok) = send_oauth_post(
+        &app,
+        "/oauth/mdblist/device/token",
+        Some(json!({ "device_code": "mdb-dev" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok["status"], "authorized");
+    assert_eq!(ok["access_token"], "mdb-at-1");
+
+    let (st, _, ref_ok) = send_oauth_post(
+        &app,
+        "/oauth/mdblist/refresh",
+        Some(json!({ "refresh_token": "mdb-rt-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ref_ok["access_token"], "mdb-at-2");
 }

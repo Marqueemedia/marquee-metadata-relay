@@ -29,6 +29,7 @@ use crate::cache::{CacheStore, CacheTier, CachedEntry, unix_now};
 use crate::config::Config;
 use crate::limiter::{DailyQuota, Limiters, ProviderCircuit, extract_client_ip};
 use crate::metrics::{CacheOutcome, Metrics, ProviderMetrics, RuntimeGauges, SwrRefreshResult};
+use crate::oauth::{OAuthBroker, oauth_router};
 use crate::singleflight::{SharedSingleflight, Singleflight};
 use crate::tvdb_upstream::TvdbUpstreamClient;
 use crate::upstream::{UpstreamClient, classify_upstream_error};
@@ -102,6 +103,7 @@ pub struct AppState {
     pub cache: CacheStore,
     pub tmdb_upstream: Option<UpstreamClient>,
     pub tvdb_upstream: Option<TvdbUpstreamClient>,
+    pub oauth: OAuthBroker,
     pub limiters: Limiters,
     pub singleflight: SharedSingleflight<Arc<CachedEntry>, FetchError>,
     pub metrics: Arc<Metrics>,
@@ -162,6 +164,7 @@ impl AppState {
             )?),
             None => None,
         };
+        let oauth = OAuthBroker::new(cfg.oauth.clone(), cfg.trust_cf_header, cfg.trust_xff_header)?;
         let singleflight = Arc::new(Singleflight::with_tracker(tasks.clone()));
         let capacity_limits = CapacityLimits {
             l1_max_bytes: cfg.l1_max_bytes.max(1024 * 1024),
@@ -177,6 +180,7 @@ impl AppState {
             cache,
             tmdb_upstream,
             tvdb_upstream,
+            oauth,
             limiters,
             singleflight,
             metrics,
@@ -228,24 +232,27 @@ pub fn build_router(state: AppState) -> Router {
         )
     });
 
+    let oauth = state.oauth.clone();
+    let metrics_state = state.clone();
     Router::new()
         .route("/", get(root_info))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_handler))
         .route("/3/{*path}", get(proxy_tmdb))
         .route("/v4/{*path}", get(proxy_tvdb))
+        .with_state(state)
+        .nest("/oauth", oauth_router(oauth))
         .layer(CompressionLayer::new())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             request_timeout,
         ))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            metrics_state,
             record_http_status_middleware,
         ))
         .layer(ConcurrencyLimitLayer::new(max_concurrent))
         .layer(trace_layer)
-        .with_state(state)
 }
 
 async fn record_http_status_middleware(
