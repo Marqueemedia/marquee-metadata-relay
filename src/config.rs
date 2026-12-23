@@ -63,7 +63,7 @@ impl Default for OAuthConfig {
             simkl_api_base: "https://api.simkl.com".to_string(),
             anilist_base: "https://anilist.co".to_string(),
             mal_base: "https://myanimelist.net".to_string(),
-            mdblist_base: "https://mdblist.com".to_string(),
+            mdblist_base: "https://api.mdblist.com".to_string(),
         }
     }
 }

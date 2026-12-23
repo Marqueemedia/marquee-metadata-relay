@@ -2515,15 +2515,16 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
     let db_dir = TempDir::new().unwrap();
 
     Mock::given(method("POST"))
-        .and(path("/oauth/device/code"))
-        .and(wiremock::matchers::body_json(
-            json!({ "client_id": "mdb-cid" }),
+        .and(path("/oauth/device-authorization/"))
+        .and(wiremock::matchers::body_string(
+            "client_id=mdb-cid&scope=write",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "device_code": "mdb-dev",
             "user_code": "MDB-123",
-            "verification_uri": "https://mdblist.com/device",
-            "expires_in": 600,
+            "verification_uri": "https://mdblist.com/oauth/device/",
+            "verification_uri_complete": "https://mdblist.com/oauth/device/?user_code=MDB-123",
+            "expires_in": 300,
             "interval": 5
         })))
         .expect(1)
@@ -2531,12 +2532,10 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
         .await;
 
     Mock::given(method("POST"))
-        .and(path("/oauth/token"))
-        .and(wiremock::matchers::body_json(json!({
-            "client_id": "mdb-cid",
-            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            "device_code": "mdb-pend"
-        })))
+        .and(path("/oauth/token/"))
+        .and(wiremock::matchers::body_string(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=mdb-pend&client_id=mdb-cid",
+        ))
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({
             "error": "authorization_pending"
         })))
@@ -2545,32 +2544,30 @@ async fn oauth_mdblist_device_code_poll_and_refresh() {
         .await;
 
     Mock::given(method("POST"))
-        .and(path("/oauth/token"))
-        .and(wiremock::matchers::body_json(json!({
-            "client_id": "mdb-cid",
-            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            "device_code": "mdb-dev"
-        })))
+        .and(path("/oauth/token/"))
+        .and(wiremock::matchers::body_string(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=mdb-dev&client_id=mdb-cid",
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "access_token": "mdb-at-1",
             "refresh_token": "mdb-rt-1",
-            "expires_in": 3600
+            "expires_in": 2592000,
+            "token_type": "Bearer",
+            "scope": "write"
         })))
         .expect(1)
         .mount(&mock)
         .await;
 
     Mock::given(method("POST"))
-        .and(path("/oauth/token"))
-        .and(wiremock::matchers::body_json(json!({
-            "client_id": "mdb-cid",
-            "grant_type": "refresh_token",
-            "refresh_token": "mdb-rt-1"
-        })))
+        .and(path("/oauth/token/"))
+        .and(wiremock::matchers::body_string(
+            "grant_type=refresh_token&refresh_token=mdb-rt-1&client_id=mdb-cid",
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "access_token": "mdb-at-2",
             "refresh_token": "mdb-rt-2",
-            "expires_in": 3600
+            "expires_in": 2592000
         })))
         .expect(1)
         .mount(&mock)

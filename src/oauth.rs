@@ -754,24 +754,31 @@ async fn mdblist_device_code(
         return provider_not_configured();
     };
 
-    let url = format!("{}/oauth/device/code", broker.cfg.mdblist_base);
-    let mut payload = serde_json::Map::new();
-    payload.insert("client_id".to_string(), json!(client_id));
-    if let Some(secret) = broker
-        .cfg
-        .mdblist_client_secret
-        .as_ref()
-        .map(|s| s.expose_secret().trim())
-        .filter(|s| !s.is_empty())
-    {
-        payload.insert("client_secret".to_string(), json!(secret));
-    }
+    let url = format!("{}/oauth/device-authorization/", broker.cfg.mdblist_base);
+    let form_body = {
+        let mut form = form_urlencoded::Serializer::new(String::new());
+        form.append_pair("client_id", client_id);
+        form.append_pair("scope", "write");
+        if let Some(secret) = broker
+            .cfg
+            .mdblist_client_secret
+            .as_ref()
+            .map(|s| s.expose_secret().trim())
+            .filter(|s| !s.is_empty())
+        {
+            form.append_pair("client_secret", secret);
+        }
+        form.finish()
+    };
     let resp = match broker
         .http
         .post(&url)
         .header(req_header::ACCEPT, "application/json")
-        .header(req_header::CONTENT_TYPE, "application/json")
-        .body(Value::Object(payload).to_string())
+        .header(
+            req_header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form_body)
         .send()
         .await
     {
@@ -814,29 +821,32 @@ async fn mdblist_device_token(
         return provider_not_configured();
     };
 
-    let url = format!("{}/oauth/token", broker.cfg.mdblist_base);
-    let mut payload = serde_json::Map::new();
-    payload.insert("client_id".to_string(), json!(client_id));
-    if let Some(secret) = broker
-        .cfg
-        .mdblist_client_secret
-        .as_ref()
-        .map(|s| s.expose_secret().trim())
-        .filter(|s| !s.is_empty())
-    {
-        payload.insert("client_secret".to_string(), json!(secret));
-    }
-    payload.insert("device_code".to_string(), json!(code));
-    payload.insert(
-        "grant_type".to_string(),
-        json!("urn:ietf:params:oauth:grant-type:device_code"),
-    );
+    let url = format!("{}/oauth/token/", broker.cfg.mdblist_base);
+    let form_body = {
+        let mut form = form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
+        form.append_pair("device_code", code);
+        form.append_pair("client_id", client_id);
+        if let Some(secret) = broker
+            .cfg
+            .mdblist_client_secret
+            .as_ref()
+            .map(|s| s.expose_secret().trim())
+            .filter(|s| !s.is_empty())
+        {
+            form.append_pair("client_secret", secret);
+        }
+        form.finish()
+    };
     let resp = match broker
         .http
         .post(&url)
         .header(req_header::ACCEPT, "application/json")
-        .header(req_header::CONTENT_TYPE, "application/json")
-        .body(Value::Object(payload).to_string())
+        .header(
+            req_header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form_body)
         .send()
         .await
     {
@@ -915,26 +925,32 @@ async fn mdblist_refresh(
         return provider_not_configured();
     };
 
-    let url = format!("{}/oauth/token", broker.cfg.mdblist_base);
-    let mut payload = serde_json::Map::new();
-    payload.insert("client_id".to_string(), json!(client_id));
-    if let Some(secret) = broker
-        .cfg
-        .mdblist_client_secret
-        .as_ref()
-        .map(|s| s.expose_secret().trim())
-        .filter(|s| !s.is_empty())
-    {
-        payload.insert("client_secret".to_string(), json!(secret));
-    }
-    payload.insert("refresh_token".to_string(), json!(refresh_token));
-    payload.insert("grant_type".to_string(), json!("refresh_token"));
+    let url = format!("{}/oauth/token/", broker.cfg.mdblist_base);
+    let form_body = {
+        let mut form = form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", "refresh_token");
+        form.append_pair("refresh_token", refresh_token);
+        form.append_pair("client_id", client_id);
+        if let Some(secret) = broker
+            .cfg
+            .mdblist_client_secret
+            .as_ref()
+            .map(|s| s.expose_secret().trim())
+            .filter(|s| !s.is_empty())
+        {
+            form.append_pair("client_secret", secret);
+        }
+        form.finish()
+    };
     let resp = match broker
         .http
         .post(&url)
         .header(req_header::ACCEPT, "application/json")
-        .header(req_header::CONTENT_TYPE, "application/json")
-        .body(Value::Object(payload).to_string())
+        .header(
+            req_header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form_body)
         .send()
         .await
     {
