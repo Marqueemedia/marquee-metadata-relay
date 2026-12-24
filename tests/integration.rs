@@ -1478,7 +1478,29 @@ async fn enforces_method_hotlink_user_agent_search_rate_limit_and_daily_quota() 
         .unwrap();
     assert_eq!(s1.status(), StatusCode::OK);
 
-    // 5. Immediate second search/discover hits stricter per-IP search 429 + Retry-After,
+    // 4b. Repeat of the same cached search bypasses the strict per-IP search miss limiter
+    //     and returns HIT-L1 even with `ip_search_burst = 1` already exhausted.
+    let s1_hit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/3/search/movie?query=matrix&primary_release_year=1999")
+                .header(http_header::USER_AGENT, "Marquee/2.0.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1_hit.status(), StatusCode::OK);
+    assert_eq!(
+        s1_hit
+            .headers()
+            .get("x-marquee-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT-L1")
+    );
+
+    // 5. Immediate uncached search/discover miss hits stricter per-IP search 429 + Retry-After,
     //    while normal ID lookup `/3/movie/100` STILL succeeds (consumes quota 2/2).
     let s2 = app
         .clone()

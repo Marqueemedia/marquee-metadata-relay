@@ -236,8 +236,8 @@ impl Config {
         let ip_hit_burst = parse_env("IP_HIT_BURST", 120)?;
         let ip_miss_rps = parse_env("IP_MISS_RPS", 8)?;
         let ip_miss_burst = parse_env("IP_MISS_BURST", 20)?;
-        let ip_search_rps = parse_env("IP_SEARCH_RPS", 2)?;
-        let ip_search_burst = parse_env("IP_SEARCH_BURST", 10)?;
+        let ip_search_rps = parse_env("IP_SEARCH_RPS", 6)?;
+        let ip_search_burst = parse_env("IP_SEARCH_BURST", 20)?;
         let tmdb_daily_quota = parse_env("TMDB_DAILY_QUOTA", 200_000u64)?;
         let tvdb_daily_quota = parse_env("TVDB_DAILY_QUOTA", 100_000u64)?;
         let block_browser_hotlink = parse_bool_env("BLOCK_BROWSER_HOTLINK", true)?;

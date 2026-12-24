@@ -550,11 +550,6 @@ async fn proxy_provider(
         }
     };
 
-    if canonical.route_family.is_high_cardinality() && !state.limiters.check_ip_search(client_ip) {
-        Metrics::inc(&pm.rate_limited_search);
-        return rate_limited_response(Limiters::jittered_retry_after(2));
-    }
-
     let req_started = Instant::now();
     let now = unix_now();
 
@@ -608,7 +603,11 @@ async fn proxy_provider(
         return resp;
     }
 
-    // Cache miss — enforce stricter per-IP miss rate limit.
+    // Cache miss — enforce stricter per-IP search/discover or miss rate limit.
+    if canonical.route_family.is_high_cardinality() && !state.limiters.check_ip_search(client_ip) {
+        Metrics::inc(&pm.rate_limited_search);
+        return rate_limited_response(Limiters::jittered_retry_after(2));
+    }
     if !state.limiters.check_ip_miss(client_ip) {
         Metrics::inc(&pm.rate_limited_miss);
         return rate_limited_response(Limiters::jittered_retry_after(2));
