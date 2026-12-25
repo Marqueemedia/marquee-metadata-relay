@@ -23,6 +23,7 @@ const TVDB_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 const TVDB_LOGIN_MAX_BYTES: usize = 64 * 1024;
 /// Cooldown after a failed `/login` so concurrent misses fail fast instead of hammering TVDB auth.
 const TVDB_LOGIN_FAILURE_BACKOFF: Duration = Duration::from_secs(15);
+const MAX_INLINE_429_RETRY_SECS: u64 = 3;
 
 #[derive(Clone)]
 struct CachedJwt {
@@ -223,6 +224,7 @@ impl TvdbUpstreamClient {
                             "Transient TVDB connection error; retrying once"
                         );
                         tokio::time::sleep(Duration::from_millis(50)).await;
+                        Metrics::inc(&self.metrics.tvdb.upstream_requests);
                         continue;
                     }
                     return Err(safe_err).with_context(|| {
@@ -241,6 +243,7 @@ impl TvdbUpstreamClient {
                     "Upstream TVDB returned 401; invalidating cached JWT and retrying once"
                 );
                 self.invalidate_token_if_matches(&token).await;
+                Metrics::inc(&self.metrics.tvdb.upstream_requests);
                 continue;
             }
 
@@ -249,7 +252,7 @@ impl TvdbUpstreamClient {
                 let retry_after = parse_retry_after_secs(&resp);
                 let delay = jittered_delay(retry_after);
                 self.circuit.record_rate_limit(delay);
-                if !retried_rate_limit {
+                if !retried_rate_limit && retry_after <= MAX_INLINE_429_RETRY_SECS {
                     retried_rate_limit = true;
                     warn!(
                         path = %req.upstream_path,
@@ -257,6 +260,7 @@ impl TvdbUpstreamClient {
                         "Upstream TVDB returned 429; setting shared cooldown and retrying once"
                     );
                     tokio::time::sleep(delay).await;
+                    Metrics::inc(&self.metrics.tvdb.upstream_requests);
                     continue;
                 }
             }

@@ -367,6 +367,50 @@ impl ProviderMetrics {
     }
 }
 
+#[derive(Default)]
+pub struct OAuthMetrics {
+    pub requests_total: AtomicU64,
+    http_responses: [AtomicU64; HttpStatusBucket::COUNT],
+    pub upstream_errors_total: AtomicU64,
+    pub rate_limited_total: AtomicU64,
+    pub sessions_started_total: AtomicU64,
+    pub sessions_authorized_total: AtomicU64,
+}
+
+impl OAuthMetrics {
+    pub fn record_http_status(&self, status_code: u16) {
+        if let Some(bucket) = HttpStatusBucket::from_status_code(status_code) {
+            self.http_responses[bucket as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> OAuthMetricsSnapshot {
+        let mut http_responses = [0u64; HttpStatusBucket::COUNT];
+        for (i, r) in self.http_responses.iter().enumerate() {
+            http_responses[i] = r.load(Ordering::Relaxed);
+        }
+        OAuthMetricsSnapshot {
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            http_responses,
+            upstream_errors_total: self.upstream_errors_total.load(Ordering::Relaxed),
+            rate_limited_total: self.rate_limited_total.load(Ordering::Relaxed),
+            sessions_started_total: self.sessions_started_total.load(Ordering::Relaxed),
+            sessions_authorized_total: self.sessions_authorized_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct OAuthMetricsSnapshot {
+    pub requests_total: u64,
+    #[serde(skip_serializing)]
+    pub http_responses: [u64; HttpStatusBucket::COUNT],
+    pub upstream_errors_total: u64,
+    pub rate_limited_total: u64,
+    pub sessions_started_total: u64,
+    pub sessions_authorized_total: u64,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RuntimeGauges {
     pub l1_entries: u64,
@@ -402,12 +446,16 @@ pub struct RuntimeGauges {
     pub tvdb_daily_quota_used: u64,
     pub tvdb_daily_quota_limit: u64,
     pub tvdb_jwt_expires_in_secs: u64,
+    pub oauth_active_sessions: u64,
+    pub oauth_inflight: u64,
+    pub oauth_inflight_limit: u64,
 }
 
 pub struct Metrics {
     started_at: Instant,
     pub tmdb: ProviderMetrics,
     pub tvdb: ProviderMetrics,
+    pub oauth: OAuthMetrics,
     route_requests: [[AtomicU64; CacheOutcome::COUNT]; RouteFamily::COUNT],
     pub tvdb_logins_total: AtomicU64,
     pub tvdb_login_errors: AtomicU64,
@@ -428,6 +476,7 @@ impl Metrics {
             started_at: Instant::now(),
             tmdb: ProviderMetrics::default(),
             tvdb: ProviderMetrics::default(),
+            oauth: OAuthMetrics::default(),
             route_requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             tvdb_logins_total: AtomicU64::new(0),
             tvdb_login_errors: AtomicU64::new(0),
@@ -448,6 +497,7 @@ impl Metrics {
     pub fn snapshot(&self, gauges: RuntimeGauges) -> MetricsSnapshot {
         let tmdb = self.tmdb.snapshot();
         let tvdb = self.tvdb.snapshot();
+        let oauth = self.oauth.snapshot();
 
         let hits_l1 = tmdb.hits_l1 + tvdb.hits_l1;
         let hits_l2 = tmdb.hits_l2 + tvdb.hits_l2;
@@ -509,6 +559,10 @@ impl Metrics {
             tvdb_updates_invalidated: self.tvdb_updates_invalidated.load(Ordering::Relaxed),
             tmdb_changes_invalidated: self.tmdb_changes_invalidated.load(Ordering::Relaxed),
             providers: ProvidersMetricsSnapshot { tmdb, tvdb },
+            oauth,
+            oauth_active_sessions: gauges.oauth_active_sessions,
+            oauth_inflight: gauges.oauth_inflight,
+            oauth_inflight_limit: gauges.oauth_inflight_limit,
             route_requests,
             l1_entries: gauges.l1_entries,
             l1_bytes: gauges.l1_bytes,
@@ -676,6 +730,10 @@ pub struct MetricsSnapshot {
     pub tvdb_updates_invalidated: u64,
     pub tmdb_changes_invalidated: u64,
     pub providers: ProvidersMetricsSnapshot,
+    pub oauth: OAuthMetricsSnapshot,
+    pub oauth_active_sessions: u64,
+    pub oauth_inflight: u64,
+    pub oauth_inflight_limit: u64,
     #[serde(skip_serializing)]
     pub route_requests: [[u64; CacheOutcome::COUNT]; RouteFamily::COUNT],
     pub l1_entries: u64,
@@ -1610,6 +1668,119 @@ impl MetricsSnapshot {
             out,
             "marquee_relay_l2_touches_flushed_total {}",
             self.l2_touches_flushed
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_requests_total Total incoming OAuth broker requests."
+        );
+        let _ = writeln!(out, "# TYPE marquee_relay_oauth_requests_total counter");
+        let _ = writeln!(
+            out,
+            "marquee_relay_oauth_requests_total {}",
+            self.oauth.requests_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_http_responses_total Inbound OAuth HTTP responses grouped by status code."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE marquee_relay_oauth_http_responses_total counter"
+        );
+        for (bucket, label) in HttpStatusBucket::ALL {
+            let _ = writeln!(
+                out,
+                "marquee_relay_oauth_http_responses_total{{status=\"{label}\"}} {}",
+                self.oauth.http_responses[bucket as usize]
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_upstream_errors_total Upstream OAuth provider errors."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE marquee_relay_oauth_upstream_errors_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "marquee_relay_oauth_upstream_errors_total {}",
+            self.oauth.upstream_errors_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_rate_limited_total OAuth requests rejected with 429 Too Many Requests."
+        );
+        let _ = writeln!(out, "# TYPE marquee_relay_oauth_rate_limited_total counter");
+        let _ = writeln!(
+            out,
+            "marquee_relay_oauth_rate_limited_total {}",
+            self.oauth.rate_limited_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_sessions_started_total Short-TTL callback OAuth sessions started."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE marquee_relay_oauth_sessions_started_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "marquee_relay_oauth_sessions_started_total {}",
+            self.oauth.sessions_started_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_sessions_authorized_total Short-TTL callback OAuth sessions completed."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE marquee_relay_oauth_sessions_authorized_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "marquee_relay_oauth_sessions_authorized_total {}",
+            self.oauth.sessions_authorized_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_active_sessions Current in-memory pending/completed OAuth sessions."
+        );
+        let _ = writeln!(out, "# TYPE marquee_relay_oauth_active_sessions gauge");
+        let _ = writeln!(
+            out,
+            "marquee_relay_oauth_active_sessions {}",
+            self.oauth_active_sessions
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_inflight_requests Current in-flight upstream OAuth HTTP calls."
+        );
+        let _ = writeln!(out, "# TYPE marquee_relay_oauth_inflight_requests gauge");
+        let _ = writeln!(
+            out,
+            "marquee_relay_oauth_inflight_requests {}",
+            self.oauth_inflight
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP marquee_relay_oauth_inflight_limit Configured maximum concurrent upstream OAuth HTTP calls."
+        );
+        let _ = writeln!(out, "# TYPE marquee_relay_oauth_inflight_limit gauge");
+        let _ = writeln!(
+            out,
+            "marquee_relay_oauth_inflight_limit {}",
+            self.oauth_inflight_limit
         );
 
         out

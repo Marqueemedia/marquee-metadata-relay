@@ -120,12 +120,20 @@ Only read-only `GET` requests matching the routes below are allowed (all others 
 - **Per-IP rate limits** (IPv6 clients share a `/64` bucket):
   - **Cache hits:** `60 RPS` (burst `120`)
   - **Cache misses:** `8 RPS` (burst `20`)
-  - **High-cardinality search & discover (`/3/search/*`, `/3/discover/movie`, `/v4/search`):** `2 RPS` (burst `10`)
-- **Bulk library scan pacing:** During initial imports of large/obscure libraries (high miss rate), cap client concurrency to **4–6 in-flight metadata requests** and bundle sub-resources via `append_to_response` instead of making separate calls.
-- **Search-as-you-type debouncing:** Debounce `/3/search/*` and `/v4/search` requests by **300–500ms** with a **2–3 character minimum** (and note both Cloudflare edge and origin enforce stricter search rate limits).
-- **User-Agent & browser headers:** Always send `User-Agent: Marquee/<semver>` and **never** send browser `Origin` or `Referer` headers on `/3/*` and `/v4/*` (both Cloudflare WAF and the relay origin reject missing/wrong `User-Agent` and `Origin`/`Referer` hotlinking with `403 Forbidden`).
+  - **High-cardinality search & discover misses (`/3/search/*`, `/3/discover/movie`, `/3/discover/tv`, `/v4/search`):** `6 RPS` (burst `20`) on origin misses only (origin cache `HIT`s bypass the search limiter; Cloudflare Free edge caps search/discover at `80 req / 10s`)
+- **Bulk library scan pacing:** During initial imports of large/obscure libraries (high miss rate), cap client concurrency to **4–6 RPS** and bundle sub-resources via `append_to_response` instead of making separate calls.
+- **Search-as-you-type debouncing:** Debounce `/3/search/*` and `/v4/search` requests by **300–500ms** with a **2–3 character minimum**.
+- **User-Agent & browser headers:** Always send `User-Agent: Marquee/<semver>` and **never** send browser `Origin` or `Referer` headers on `/3/*`, `/v4/*`, or programmatic `/oauth/*` API routes (the relay rejects `Origin`/`Referer` hotlinking with `403 Forbidden`, and `/3/*` + `/v4/*` require the `Marquee/` User-Agent prefix).
 - **Error & retry handling:**
   - **`429 Too Many Requests` / `503 Service Unavailable`:** Always check the `Retry-After` header and retry with exponential backoff + random jitter.
   - **`404 Not Found`:** Upstream `404`s are negatively cached (`30m–6h`); do not aggressively retry `404` responses in a tight loop.
   - **`502 Bad Gateway` / `504 Gateway Timeout`:** Retry with backoff (note that when an older cached copy exists, the relay automatically returns `200 OK` with `X-Marquee-Cache: STALE-IF-ERROR` instead of failing).
 - **Debugging headers:** Inspect `CF-Cache-Status` (Cloudflare Tier-0) and `X-Marquee-Cache` (`HIT-L1`, `HIT-L2`, `STALE`, `STALE-IF-ERROR`, `COALESCED`, `MISS`) during QA to verify cache hit rates.
+
+---
+
+## 7. OAuth Broker (`/oauth/*`)
+
+- **Discovery:** Call `GET /oauth/providers` to check which providers (`trakt`, `tmdb`, `simkl`, `anilist`, `mal`, `mdblist`) are configured on the relay (`503 {"error":"provider_not_configured"}` if disabled).
+- **Private relay mode:** If `RELAY_AUTH_TOKEN` is configured, include `Authorization: Bearer <token>` on programmatic `/oauth/*` JSON routes (`/providers`, `/start`, `/poll`, `/device/*`, `/refresh`). Browser redirect targets (`/done`, `/callback`) remain public.
+- **Rate limits & security:** `30 req/min` (burst `6`) for `/start`, `/device/code`, `/refresh`; `60 req/min` (burst `12`) for `/poll`, `/device/token`, `/callback`, `/done`, `/providers`. All `/oauth/*` responses set `Cache-Control: no-store`; `POST` bodies are capped at 4 KiB and must be empty or `Content-Type: application/json`.

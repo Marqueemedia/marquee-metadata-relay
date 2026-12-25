@@ -13,6 +13,9 @@ use crate::limiter::ProviderCircuit;
 use crate::metrics::{Metrics, UpstreamErrorKind};
 
 const ERROR_SNIPPET_MAX_BYTES: usize = 256;
+/// Only sleep-and-retry in-request on short upstream 429s; longer Retry-Afters fail fast into
+/// shared ProviderCircuit cooldown + STALE-IF-ERROR instead of pinning semaphore permits.
+const MAX_INLINE_429_RETRY_SECS: u64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct UpstreamResponse {
@@ -99,6 +102,7 @@ impl UpstreamClient {
                             "Transient TMDB connection error; retrying once"
                         );
                         tokio::time::sleep(Duration::from_millis(50)).await;
+                        Metrics::inc(&self.metrics.tmdb.upstream_requests);
                         continue;
                     }
                     return Err(safe_err).with_context(|| {
@@ -114,7 +118,7 @@ impl UpstreamClient {
                 let retry_after = parse_retry_after_secs(&resp);
                 let delay = jittered_delay(retry_after);
                 self.circuit.record_rate_limit(delay);
-                if !retried_rate_limit {
+                if !retried_rate_limit && retry_after <= MAX_INLINE_429_RETRY_SECS {
                     retried_rate_limit = true;
                     warn!(
                         path = %req.upstream_path,
@@ -122,6 +126,7 @@ impl UpstreamClient {
                         "Upstream TMDB returned 429; setting shared cooldown and retrying once"
                     );
                     tokio::time::sleep(delay).await;
+                    Metrics::inc(&self.metrics.tmdb.upstream_requests);
                     continue;
                 }
             }

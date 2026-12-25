@@ -22,6 +22,7 @@ use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
 const LAST_HIT_TOUCH_INTERVAL_SECS: i64 = 3600;
 const MAX_PENDING_TOUCHES: usize = 10_000;
 const TOUCH_FLUSH_CHUNK_SIZE: usize = 500;
+const INVALIDATE_CHUNK_SIZE: usize = 200;
 const EXPIRED_DELETE_BATCH_SIZE: i64 = 1000;
 const EXPIRED_DELETE_MAX_BATCHES: usize = 50;
 /// Cap per-prune incremental vacuum to 2,000 pages (~8 MiB at 4 KiB pages) so large DBs never stall writers.
@@ -650,113 +651,128 @@ impl CacheStore {
             .await
     }
 
-    /// Marks multiple `[prefix, upper_bound)` ranges stale inside a single SQLite write transaction.
+    /// Marks multiple `[prefix, upper_bound)` ranges stale in bounded SQLite write transactions
+    /// so large invalidation waves never starve live cache-miss writes.
     pub async fn mark_prefixes_stale(&self, ranges: &[(String, String)]) -> Result<u64> {
         if ranges.is_empty() {
             return Ok(0);
         }
 
-        let mut tx = self.write_db.begin().await?;
-        let mut invalidated_keys = Vec::new();
+        let mut total_invalidated = 0u64;
 
-        for (prefix, upper_bound) in ranges {
-            let keys: Vec<String> = sqlx::query_scalar(
-                "SELECT cache_key FROM cache_entries WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0",
-            )
-            .bind(prefix)
-            .bind(upper_bound)
-            .fetch_all(&mut *tx)
-            .await?;
+        for chunk in ranges.chunks(INVALIDATE_CHUNK_SIZE) {
+            let mut tx = self.write_db.begin().await?;
+            let mut invalidated_keys = Vec::new();
 
-            if keys.is_empty() {
-                continue;
+            for (prefix, upper_bound) in chunk {
+                let keys: Vec<String> = sqlx::query_scalar(
+                    "SELECT cache_key FROM cache_entries WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0",
+                )
+                .bind(prefix)
+                .bind(upper_bound)
+                .fetch_all(&mut *tx)
+                .await?;
+
+                if keys.is_empty() {
+                    continue;
+                }
+
+                sqlx::query(
+                    "UPDATE cache_entries SET fresh_until = 0 WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0",
+                )
+                .bind(prefix)
+                .bind(upper_bound)
+                .execute(&mut *tx)
+                .await?;
+
+                invalidated_keys.extend(keys);
             }
 
-            sqlx::query(
-                "UPDATE cache_entries SET fresh_until = 0 WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0",
-            )
-            .bind(prefix)
-            .bind(upper_bound)
-            .execute(&mut *tx)
-            .await?;
+            tx.commit().await?;
 
-            invalidated_keys.extend(keys);
+            for k in &invalidated_keys {
+                self.l1.invalidate(k).await;
+            }
+            total_invalidated += invalidated_keys.len() as u64;
+            tokio::task::yield_now().await;
         }
 
-        tx.commit().await?;
-
-        for k in &invalidated_keys {
-            self.l1.invalidate(k).await;
-        }
-        Ok(invalidated_keys.len() as u64)
+        Ok(total_invalidated)
     }
 
     /// Marks TMDB resource keys matching `base_path`, `base_path?...`, or `base_path/...` stale
-    /// in a single transaction without matching longer numeric IDs (e.g. `/movie/550` never matches `/movie/5500`).
+    /// in bounded transactions without matching longer numeric IDs (e.g. `/movie/550` never matches `/movie/5500`).
     pub async fn mark_tmdb_resources_stale(&self, base_paths: &[String]) -> Result<u64> {
         if base_paths.is_empty() {
             return Ok(0);
         }
 
-        let mut tx = self.write_db.begin().await?;
-        let mut invalidated_keys = Vec::new();
+        let mut total_invalidated = 0u64;
 
-        for base in base_paths {
-            // ASCII '/' (47) + 1 == '0' (48), and '?' (63) + 1 == '@' (64).
-            let slash_lo = format!("{base}/");
-            let slash_hi = format!("{base}0");
-            let query_lo = format!("{base}?");
-            let query_hi = format!("{base}@");
+        for chunk in base_paths.chunks(INVALIDATE_CHUNK_SIZE) {
+            let mut tx = self.write_db.begin().await?;
+            let mut invalidated_keys = Vec::new();
 
-            let keys: Vec<String> = sqlx::query_scalar(
-                r#"
-                SELECT cache_key FROM cache_entries
-                WHERE fresh_until > 0 AND (
-                    cache_key = ?1
-                    OR (cache_key >= ?2 AND cache_key < ?3)
-                    OR (cache_key >= ?4 AND cache_key < ?5)
+            for base in chunk {
+                // ASCII '/' (47) + 1 == '0' (48), and '?' (63) + 1 == '@' (64).
+                let slash_lo = format!("{base}/");
+                let slash_hi = format!("{base}0");
+                let query_lo = format!("{base}?");
+                let query_hi = format!("{base}@");
+
+                let keys: Vec<String> = sqlx::query_scalar(
+                    r#"
+                    SELECT cache_key FROM cache_entries
+                    WHERE fresh_until > 0 AND (
+                        cache_key = ?1
+                        OR (cache_key >= ?2 AND cache_key < ?3)
+                        OR (cache_key >= ?4 AND cache_key < ?5)
+                    )
+                    "#,
                 )
-                "#,
-            )
-            .bind(base)
-            .bind(&slash_lo)
-            .bind(&slash_hi)
-            .bind(&query_lo)
-            .bind(&query_hi)
-            .fetch_all(&mut *tx)
-            .await?;
+                .bind(base)
+                .bind(&slash_lo)
+                .bind(&slash_hi)
+                .bind(&query_lo)
+                .bind(&query_hi)
+                .fetch_all(&mut *tx)
+                .await?;
 
-            if keys.is_empty() {
-                continue;
+                if keys.is_empty() {
+                    continue;
+                }
+
+                sqlx::query(
+                    r#"
+                    UPDATE cache_entries SET fresh_until = 0
+                    WHERE fresh_until > 0 AND (
+                        cache_key = ?1
+                        OR (cache_key >= ?2 AND cache_key < ?3)
+                        OR (cache_key >= ?4 AND cache_key < ?5)
+                    )
+                    "#,
+                )
+                .bind(base)
+                .bind(&slash_lo)
+                .bind(&slash_hi)
+                .bind(&query_lo)
+                .bind(&query_hi)
+                .execute(&mut *tx)
+                .await?;
+
+                invalidated_keys.extend(keys);
             }
 
-            sqlx::query(
-                r#"
-                UPDATE cache_entries SET fresh_until = 0
-                WHERE fresh_until > 0 AND (
-                    cache_key = ?1
-                    OR (cache_key >= ?2 AND cache_key < ?3)
-                    OR (cache_key >= ?4 AND cache_key < ?5)
-                )
-                "#,
-            )
-            .bind(base)
-            .bind(&slash_lo)
-            .bind(&slash_hi)
-            .bind(&query_lo)
-            .bind(&query_hi)
-            .execute(&mut *tx)
-            .await?;
+            tx.commit().await?;
 
-            invalidated_keys.extend(keys);
+            for k in &invalidated_keys {
+                self.l1.invalidate(k).await;
+            }
+            total_invalidated += invalidated_keys.len() as u64;
+            tokio::task::yield_now().await;
         }
 
-        tx.commit().await?;
-
-        for k in &invalidated_keys {
-            self.l1.invalidate(k).await;
-        }
-        Ok(invalidated_keys.len() as u64)
+        Ok(total_invalidated)
     }
 
     pub async fn get_meta(&self, key: &str) -> Result<Option<String>> {
@@ -1267,5 +1283,33 @@ mod tests {
             .unwrap();
         assert_eq!(store2.entry_count().await, 0);
         assert!(store2.health_check().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn chunked_invalidation_handles_more_than_one_chunk() {
+        let dir = TempDir::new().unwrap();
+        let store = CacheStore::open(
+            &dir.path().join("cache.db"),
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let now = unix_now();
+        let mut paths = Vec::with_capacity(225);
+        for i in 1..=225u32 {
+            let key = format!("/movie/{i}");
+            let entry = Arc::new(
+                CachedEntry::from_plain_json(200, br#"{"id":1}"#, now, 86400, 86400).unwrap(),
+            );
+            store.put(key.clone(), entry, true).await;
+            paths.push(key);
+        }
+
+        let invalidated = store.mark_tmdb_resources_stale(&paths).await.unwrap();
+        assert_eq!(invalidated, 225);
+
+        let hit = store.get("/movie/225", now + 10, true).await.unwrap();
+        assert!(hit.is_stale);
     }
 }

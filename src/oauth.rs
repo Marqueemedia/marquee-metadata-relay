@@ -16,16 +16,19 @@ use governor::clock::DefaultClock;
 use governor::state::keyed::DashMapStateStore;
 use governor::{Quota, RateLimiter};
 use reqwest::{Client, header as req_header};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 use url::form_urlencoded;
 
 use crate::config::OAuthConfig;
 use crate::limiter::extract_client_ip;
+use crate::metrics::Metrics;
+use crate::routes::verify_bearer;
 use crate::upstream::{build_hardened_http_client, read_bounded_bytes};
 
 const MAX_OAUTH_REQ_BYTES: usize = 4096;
@@ -34,6 +37,8 @@ const OAUTH_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const OAUTH_PENDING_TTL: Duration = Duration::from_secs(300);
 const OAUTH_COMPLETED_TTL: Duration = Duration::from_secs(60);
 const MAX_OAUTH_SESSIONS: usize = 10_000;
+const MAX_OAUTH_INFLIGHT: usize = 32;
+const OAUTH_INFLIGHT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const PKCE_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-";
 
@@ -53,12 +58,14 @@ type KeyedIpLimiter = RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultCloc
 
 enum SessionState {
     Pending {
-        code_verifier: Option<String>,
+        code_verifier: Option<SecretString>,
     },
+    /// Code exchange is currently in flight; rejects duplicate callbacks atomically.
+    Exchanging,
     Denied,
     Authorized {
-        access_token: String,
-        refresh_token: Option<String>,
+        access_token: SecretString,
+        refresh_token: Option<SecretString>,
         expires_in: Option<u64>,
         created_at: Option<u64>,
         token_type: Option<String>,
@@ -78,15 +85,32 @@ pub struct OAuthBroker {
     sessions: Arc<Mutex<HashMap<String, OAuthSession>>>,
     start_limiter: Arc<KeyedIpLimiter>,
     poll_limiter: Arc<KeyedIpLimiter>,
+    upstream_inflight: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
     trust_cf_header: bool,
     trust_xff_header: bool,
+    block_browser_hotlink: bool,
+    relay_auth_token: Option<SecretString>,
 }
 
 impl OAuthBroker {
-    pub fn new(cfg: OAuthConfig, trust_cf_header: bool, trust_xff_header: bool) -> Result<Self> {
+    pub fn new(
+        cfg: OAuthConfig,
+        metrics: Arc<Metrics>,
+        trust_cf_header: bool,
+        trust_xff_header: bool,
+        block_browser_hotlink: bool,
+        relay_auth_token: Option<SecretString>,
+    ) -> Result<Self> {
         let http = build_hardened_http_client(OAUTH_UPSTREAM_TIMEOUT, "OAuth")?;
-        let start_quota = Quota::per_minute(NonZeroU32::new(cfg.start_rpm.max(1)).expect("nz"));
-        let poll_quota = Quota::per_minute(NonZeroU32::new(cfg.poll_rpm.max(1)).expect("nz"));
+        let start_rpm = cfg.start_rpm.max(1);
+        let poll_rpm = cfg.poll_rpm.max(1);
+        let start_burst = start_rpm.min(6);
+        let poll_burst = poll_rpm.min(12);
+        let start_quota = Quota::per_minute(NonZeroU32::new(start_rpm).expect("nz"))
+            .allow_burst(NonZeroU32::new(start_burst).expect("nz"));
+        let poll_quota = Quota::per_minute(NonZeroU32::new(poll_rpm).expect("nz"))
+            .allow_burst(NonZeroU32::new(poll_burst).expect("nz"));
 
         Ok(Self {
             cfg: Arc::new(cfg),
@@ -94,9 +118,42 @@ impl OAuthBroker {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             start_limiter: Arc::new(RateLimiter::keyed(start_quota)),
             poll_limiter: Arc::new(RateLimiter::keyed(poll_quota)),
+            upstream_inflight: Arc::new(Semaphore::new(MAX_OAUTH_INFLIGHT)),
+            metrics,
             trust_cf_header,
             trust_xff_header,
+            block_browser_hotlink,
+            relay_auth_token,
         })
+    }
+
+    pub fn active_sessions(&self) -> u64 {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len() as u64
+    }
+
+    pub fn inflight_active(&self) -> u64 {
+        MAX_OAUTH_INFLIGHT.saturating_sub(self.upstream_inflight.available_permits()) as u64
+    }
+
+    pub fn inflight_limit(&self) -> u64 {
+        MAX_OAUTH_INFLIGHT as u64
+    }
+
+    async fn acquire_upstream_permit(
+        &self,
+    ) -> std::result::Result<OwnedSemaphorePermit, Response<Body>> {
+        match tokio::time::timeout(
+            OAUTH_INFLIGHT_ACQUIRE_TIMEOUT,
+            Arc::clone(&self.upstream_inflight).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(oauth_overloaded(2)),
+        }
     }
 
     /// Evicts expired in-memory OAuth sessions and shrinks per-IP rate-limiter DashMaps.
@@ -151,12 +208,70 @@ impl OAuthBroker {
 
     fn check_start_rate(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
         let ip = extract_client_ip(headers, peer, self.trust_cf_header, self.trust_xff_header);
-        self.start_limiter.check_key(&ip).is_ok()
+        if self.start_limiter.check_key(&ip).is_ok() {
+            true
+        } else {
+            Metrics::inc(&self.metrics.oauth.rate_limited_total);
+            false
+        }
     }
 
     fn check_poll_rate(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
         let ip = extract_client_ip(headers, peer, self.trust_cf_header, self.trust_xff_header);
-        self.poll_limiter.check_key(&ip).is_ok()
+        if self.poll_limiter.check_key(&ip).is_ok() {
+            true
+        } else {
+            Metrics::inc(&self.metrics.oauth.rate_limited_total);
+            false
+        }
+    }
+
+    /// Enforces per-IP rate limiting, optional private-relay Bearer auth, and browser hotlink/CSRF
+    /// rejection on programmatic JSON `/oauth/*` endpoints (not browser redirect `/callback` or `/done`).
+    fn guard_api_request(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+        use_start_bucket: bool,
+    ) -> std::result::Result<(), Response<Body>> {
+        let allowed = if use_start_bucket {
+            self.check_start_rate(headers, peer)
+        } else {
+            self.check_poll_rate(headers, peer)
+        };
+        if !allowed {
+            return Err(oauth_rate_limited(2));
+        }
+        if let Some(ref expected) = self.relay_auth_token
+            && !verify_bearer(headers, expected)
+        {
+            return Err(oauth_json(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "unauthorized" }),
+            ));
+        }
+        if self.block_browser_hotlink
+            && (headers.contains_key(header::ORIGIN) || headers.contains_key(header::REFERER))
+        {
+            return Err(oauth_json(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "browser_hotlink_forbidden" }),
+            ));
+        }
+        Ok(())
+    }
+
+    fn upstream_error(
+        &self,
+        provider: &'static str,
+        reason: impl std::fmt::Display,
+    ) -> Response<Body> {
+        Metrics::inc(&self.metrics.oauth.upstream_errors_total);
+        warn!(provider, reason = %reason, "OAuth upstream request failed");
+        oauth_json(
+            StatusCode::BAD_GATEWAY,
+            json!({ "error": "upstream_error" }),
+        )
     }
 }
 
@@ -203,8 +318,8 @@ async fn providers_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    if !broker.check_poll_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), false) {
+        return resp;
     }
     oauth_json(StatusCode::OK, broker.providers_status())
 }
@@ -219,8 +334,8 @@ async fn trakt_device_code(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_start_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), true) {
+        return resp;
     }
     if let Err(resp) = reject_oversized_empty_body(&headers, body).await {
         return resp;
@@ -231,6 +346,11 @@ async fn trakt_device_code(
     if broker.cfg.trakt_client_secret.is_none() {
         return provider_not_configured();
     }
+
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     let url = format!("{}/oauth/device/code", broker.cfg.trakt_api_base);
     let payload = json!({ "client_id": client_id });
@@ -246,17 +366,17 @@ async fn trakt_device_code(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("trakt"),
+        Err(e) => return broker.upstream_error("trakt", classify_reqwest_err(&e)),
     };
 
     if !resp.status().is_success() {
-        return oauth_upstream_error("trakt");
+        return broker.upstream_error("trakt", format!("http_{}", resp.status().as_u16()));
     }
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        return oauth_upstream_error("trakt");
+        return broker.upstream_error("trakt", "response_too_large");
     };
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return oauth_upstream_error("trakt");
+        return broker.upstream_error("trakt", "invalid_json");
     };
     oauth_json(StatusCode::OK, val)
 }
@@ -272,8 +392,8 @@ async fn trakt_device_token(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_poll_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), false) {
+        return resp;
     }
     let req: DeviceCodeBody = match parse_json_body(&headers, body).await {
         Ok(v) => v,
@@ -294,6 +414,11 @@ async fn trakt_device_token(
         return provider_not_configured();
     };
 
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
     let url = format!("{}/oauth/device/token", broker.cfg.trakt_api_base);
     let payload = json!({
         "code": code,
@@ -312,17 +437,17 @@ async fn trakt_device_token(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("trakt"),
+        Err(e) => return broker.upstream_error("trakt", classify_reqwest_err(&e)),
     };
 
     let status = resp.status().as_u16();
     match status {
         200 => {
             let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-                return oauth_upstream_error("trakt");
+                return broker.upstream_error("trakt", "response_too_large");
             };
             let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-                return oauth_upstream_error("trakt");
+                return broker.upstream_error("trakt", "invalid_json");
             };
             oauth_json(
                 StatusCode::OK,
@@ -343,7 +468,7 @@ async fn trakt_device_token(
             StatusCode::OK,
             json!({ "status": "denied_or_expired", "upstream_status": status }),
         ),
-        _ => oauth_upstream_error("trakt"),
+        _ => broker.upstream_error("trakt", format!("http_{status}")),
     }
 }
 
@@ -358,8 +483,8 @@ async fn trakt_refresh(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_start_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), true) {
+        return resp;
     }
     let req: RefreshTokenBody = match parse_json_body(&headers, body).await {
         Ok(v) => v,
@@ -375,6 +500,11 @@ async fn trakt_refresh(
 
     let Some(client_id) = broker.cfg.trakt_client_id.as_deref() else {
         return provider_not_configured();
+    };
+
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let url = format!("{}/oauth/token", broker.cfg.trakt_api_base);
@@ -405,7 +535,7 @@ async fn trakt_refresh(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("trakt"),
+        Err(e) => return broker.upstream_error("trakt", classify_reqwest_err(&e)),
     };
 
     let status = resp.status().as_u16();
@@ -416,13 +546,13 @@ async fn trakt_refresh(
         );
     }
     if status != 200 {
-        return oauth_upstream_error("trakt");
+        return broker.upstream_error("trakt", format!("http_{status}"));
     }
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        return oauth_upstream_error("trakt");
+        return broker.upstream_error("trakt", "response_too_large");
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return oauth_upstream_error("trakt");
+        return broker.upstream_error("trakt", "invalid_json");
     };
     oauth_json(
         StatusCode::OK,
@@ -447,14 +577,19 @@ async fn tmdb_start(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_start_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), true) {
+        return resp;
     }
     if let Err(resp) = reject_oversized_empty_body(&headers, body).await {
         return resp;
     }
     let Some(ref read_token) = broker.cfg.tmdb_v4_read_token else {
         return provider_not_configured();
+    };
+
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let url = format!("{}/auth/request_token", broker.cfg.tmdb_v4_api_base);
@@ -471,24 +606,24 @@ async fn tmdb_start(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("tmdb"),
+        Err(e) => return broker.upstream_error("tmdb", classify_reqwest_err(&e)),
     };
 
     if !resp.status().is_success() {
-        return oauth_upstream_error("tmdb");
+        return broker.upstream_error("tmdb", format!("http_{}", resp.status().as_u16()));
     }
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        return oauth_upstream_error("tmdb");
+        return broker.upstream_error("tmdb", "response_too_large");
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return oauth_upstream_error("tmdb");
+        return broker.upstream_error("tmdb", "invalid_json");
     };
     let Some(token) = v
         .get("request_token")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return oauth_upstream_error("tmdb");
+        return broker.upstream_error("tmdb", "missing_request_token");
     };
 
     let mut ser = form_urlencoded::Serializer::new(String::new());
@@ -506,7 +641,14 @@ async fn tmdb_start(
     )
 }
 
-async fn tmdb_done() -> Response<Body> {
+async fn tmdb_done(
+    State(broker): State<OAuthBroker>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if !broker.check_poll_rate(&headers, peer.map(|Extension(c)| c.0)) {
+        return oauth_rate_limited(2);
+    }
     oauth_html(StatusCode::OK, HTML_TMDB_DONE)
 }
 
@@ -521,8 +663,8 @@ async fn tmdb_poll(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_poll_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), false) {
+        return resp;
     }
     let req: TmdbPollBody = match parse_json_body(&headers, body).await {
         Ok(v) => v,
@@ -539,6 +681,11 @@ async fn tmdb_poll(
         return provider_not_configured();
     };
 
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
     let url = format!("{}/auth/access_token", broker.cfg.tmdb_v4_api_base);
     let payload = json!({ "request_token": request_token });
     let resp = match broker
@@ -552,7 +699,7 @@ async fn tmdb_poll(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("tmdb"),
+        Err(e) => return broker.upstream_error("tmdb", classify_reqwest_err(&e)),
     };
 
     let status = resp.status().as_u16();
@@ -599,7 +746,7 @@ async fn tmdb_poll(
         return oauth_json(StatusCode::OK, json!({ "status": "expired" }));
     }
 
-    oauth_upstream_error("tmdb")
+    broker.upstream_error("tmdb", format!("http_{status}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -612,14 +759,19 @@ async fn simkl_pin_start(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_start_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), true) {
+        return resp;
     }
     if let Err(resp) = reject_oversized_empty_body(&headers, body).await {
         return resp;
     }
     let Some(ref client_id) = broker.cfg.simkl_client_id else {
         return provider_not_configured();
+    };
+
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let url = format!("{}/oauth/pin", broker.cfg.simkl_api_base);
@@ -632,17 +784,17 @@ async fn simkl_pin_start(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("simkl"),
+        Err(e) => return broker.upstream_error("simkl", classify_reqwest_err(&e)),
     };
 
     if !resp.status().is_success() {
-        return oauth_upstream_error("simkl");
+        return broker.upstream_error("simkl", format!("http_{}", resp.status().as_u16()));
     }
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        return oauth_upstream_error("simkl");
+        return broker.upstream_error("simkl", "response_too_large");
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return oauth_upstream_error("simkl");
+        return broker.upstream_error("simkl", "invalid_json");
     };
     oauth_json(
         StatusCode::OK,
@@ -655,7 +807,14 @@ async fn simkl_pin_start(
     )
 }
 
-async fn simkl_done() -> Response<Body> {
+async fn simkl_done(
+    State(broker): State<OAuthBroker>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if !broker.check_poll_rate(&headers, peer.map(|Extension(c)| c.0)) {
+        return oauth_rate_limited(2);
+    }
     oauth_html(StatusCode::OK, HTML_SIMKL_DONE)
 }
 
@@ -670,8 +829,8 @@ async fn simkl_pin_poll(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_poll_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), false) {
+        return resp;
     }
     let req: SimklPollBody = match parse_json_body(&headers, body).await {
         Ok(v) => v,
@@ -692,6 +851,11 @@ async fn simkl_pin_poll(
         return provider_not_configured();
     };
 
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
     let url = format!("{}/oauth/pin/{user_code}", broker.cfg.simkl_api_base);
     let resp = match broker
         .http
@@ -702,15 +866,15 @@ async fn simkl_pin_poll(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("simkl"),
+        Err(e) => return broker.upstream_error("simkl", classify_reqwest_err(&e)),
     };
 
     let status = resp.status().as_u16();
     if status != 200 && status != 400 && status != 404 {
-        return oauth_upstream_error("simkl");
+        return broker.upstream_error("simkl", format!("http_{status}"));
     }
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        return oauth_upstream_error("simkl");
+        return broker.upstream_error("simkl", "response_too_large");
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
         return oauth_json(StatusCode::OK, json!({ "status": "expired" }));
@@ -744,14 +908,19 @@ async fn mdblist_device_code(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_start_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), true) {
+        return resp;
     }
     if let Err(resp) = reject_oversized_empty_body(&headers, body).await {
         return resp;
     }
     let Some(client_id) = broker.cfg.mdblist_client_id.as_deref() else {
         return provider_not_configured();
+    };
+
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let url = format!("{}/oauth/device-authorization/", broker.cfg.mdblist_base);
@@ -783,16 +952,16 @@ async fn mdblist_device_code(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("mdblist"),
+        Err(e) => return broker.upstream_error("mdblist", classify_reqwest_err(&e)),
     };
     if !resp.status().is_success() {
-        return oauth_upstream_error("mdblist");
+        return broker.upstream_error("mdblist", format!("http_{}", resp.status().as_u16()));
     }
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        return oauth_upstream_error("mdblist");
+        return broker.upstream_error("mdblist", "response_too_large");
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return oauth_upstream_error("mdblist");
+        return broker.upstream_error("mdblist", "invalid_json");
     };
     oauth_json(StatusCode::OK, v)
 }
@@ -803,8 +972,8 @@ async fn mdblist_device_token(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_poll_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), false) {
+        return resp;
     }
     let req: DeviceCodeBody = match parse_json_body(&headers, body).await {
         Ok(v) => v,
@@ -819,6 +988,11 @@ async fn mdblist_device_token(
     }
     let Some(client_id) = broker.cfg.mdblist_client_id.as_deref() else {
         return provider_not_configured();
+    };
+
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let url = format!("{}/oauth/token/", broker.cfg.mdblist_base);
@@ -851,7 +1025,7 @@ async fn mdblist_device_token(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("mdblist"),
+        Err(e) => return broker.upstream_error("mdblist", classify_reqwest_err(&e)),
     };
 
     let status = resp.status().as_u16();
@@ -897,7 +1071,7 @@ async fn mdblist_device_token(
         _ if (400..500).contains(&status) => {
             oauth_json(StatusCode::OK, json!({ "status": "denied_or_expired" }))
         }
-        _ => oauth_upstream_error("mdblist"),
+        _ => broker.upstream_error("mdblist", format!("http_{status}")),
     }
 }
 
@@ -907,8 +1081,8 @@ async fn mdblist_refresh(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_start_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), true) {
+        return resp;
     }
     let req: RefreshTokenBody = match parse_json_body(&headers, body).await {
         Ok(v) => v,
@@ -923,6 +1097,11 @@ async fn mdblist_refresh(
     }
     let Some(client_id) = broker.cfg.mdblist_client_id.as_deref() else {
         return provider_not_configured();
+    };
+
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let url = format!("{}/oauth/token/", broker.cfg.mdblist_base);
@@ -955,7 +1134,7 @@ async fn mdblist_refresh(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("mdblist"),
+        Err(e) => return broker.upstream_error("mdblist", classify_reqwest_err(&e)),
     };
     let status = resp.status().as_u16();
     if status == 400 || status == 401 {
@@ -965,13 +1144,13 @@ async fn mdblist_refresh(
         );
     }
     if status != 200 {
-        return oauth_upstream_error("mdblist");
+        return broker.upstream_error("mdblist", format!("http_{status}"));
     }
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        return oauth_upstream_error("mdblist");
+        return broker.upstream_error("mdblist", "response_too_large");
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return oauth_upstream_error("mdblist");
+        return broker.upstream_error("mdblist", "invalid_json");
     };
     oauth_json(StatusCode::OK, v)
 }
@@ -1031,8 +1210,8 @@ async fn session_start(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_start_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), true) {
+        return resp;
     }
     if let Err(resp) = reject_oversized_empty_body(&headers, body).await {
         return resp;
@@ -1104,12 +1283,13 @@ async fn session_start(
             OAuthSession {
                 poll_secret_hash,
                 state: SessionState::Pending {
-                    code_verifier: code_verifier.clone(),
+                    code_verifier: code_verifier.clone().map(SecretString::from),
                 },
                 expires_at: now + OAUTH_PENDING_TTL,
             },
         );
     }
+    Metrics::inc(&broker.metrics.oauth.sessions_started_total);
 
     let redirect_uri = format!(
         "{}/oauth/{}/callback",
@@ -1232,39 +1412,53 @@ async fn session_callback(
     let key = format!("oauth:{}:{state_val}", provider.as_str());
     let now = Instant::now();
 
-    // Verify session exists, is unexpired, and is still pending; extract PKCE verifier if MAL.
-    let (poll_secret_hash, code_verifier) = {
+    // Atomically validate session and transition `Pending -> Denied` (on error) or
+    // `Pending -> Exchanging` under a single mutex lock so concurrent/duplicate browser
+    // callbacks cannot race or wipe out a completed `Authorized` session.
+    let (poll_secret_hash, code_verifier, auth_code) = {
         let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        match map.get(&key) {
-            Some(sess) if sess.expires_at > now => match &sess.state {
-                SessionState::Pending { code_verifier } => {
-                    (sess.poll_secret_hash, code_verifier.clone())
-                }
-                _ => return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR),
-            },
-            Some(_) => {
-                map.remove(&key);
-                return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR);
-            }
-            None => return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR),
+        let Some(sess) = map.get_mut(&key) else {
+            return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR);
+        };
+        if sess.expires_at <= now {
+            map.remove(&key);
+            return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR);
+        }
+        if !matches!(sess.state, SessionState::Pending { .. }) {
+            return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR);
+        }
+
+        if error_param.is_some() {
+            sess.state = SessionState::Denied;
+            sess.expires_at = Instant::now() + OAUTH_COMPLETED_TTL;
+            return oauth_html(StatusCode::OK, HTML_OAUTH_DENIED);
+        }
+
+        let Some(auth_code) = code_param.filter(|c| !c.trim().is_empty() && c.len() <= 2048) else {
+            return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR);
+        };
+
+        let prev = std::mem::replace(&mut sess.state, SessionState::Exchanging);
+        let verifier = match prev {
+            SessionState::Pending { code_verifier } => code_verifier,
+            _ => unreachable!(),
+        };
+        (sess.poll_secret_hash, verifier, auth_code)
+    };
+
+    let remove_if_exchanging = |broker: &OAuthBroker, key: &str| {
+        let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if map
+            .get(key)
+            .is_some_and(|s| matches!(s.state, SessionState::Exchanging))
+        {
+            map.remove(key);
         }
     };
 
-    if error_param.is_some() {
-        let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.insert(
-            key,
-            OAuthSession {
-                poll_secret_hash,
-                state: SessionState::Denied,
-                expires_at: Instant::now() + OAUTH_COMPLETED_TTL,
-            },
-        );
-        return oauth_html(StatusCode::OK, HTML_OAUTH_DENIED);
-    }
-
-    let Some(auth_code) = code_param.filter(|c| !c.trim().is_empty() && c.len() <= 2048) else {
-        return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR);
+    let Ok(_permit) = broker.acquire_upstream_permit().await else {
+        remove_if_exchanging(&broker, &key);
+        return oauth_html(StatusCode::SERVICE_UNAVAILABLE, HTML_OAUTH_ERROR);
     };
 
     let redirect_uri = format!(
@@ -1276,6 +1470,7 @@ async fn session_callback(
     let exchange_resp = match provider {
         SessionProvider::Trakt => {
             let Some(client_id) = broker.cfg.trakt_client_id.as_deref() else {
+                remove_if_exchanging(&broker, &key);
                 return oauth_html(StatusCode::SERVICE_UNAVAILABLE, HTML_OAUTH_ERROR);
             };
             let url = format!("{}/oauth/token", broker.cfg.trakt_api_base);
@@ -1294,7 +1489,7 @@ async fn session_callback(
             payload.insert("redirect_uri".to_string(), json!(redirect_uri));
             payload.insert("grant_type".to_string(), json!("authorization_code"));
             if let Some(ref verifier) = code_verifier {
-                payload.insert("code_verifier".to_string(), json!(verifier));
+                payload.insert("code_verifier".to_string(), json!(verifier.expose_secret()));
             }
             broker
                 .http
@@ -1312,6 +1507,7 @@ async fn session_callback(
                 broker.cfg.anilist_client_id.as_deref(),
                 broker.cfg.anilist_client_secret.as_ref(),
             ) else {
+                remove_if_exchanging(&broker, &key);
                 return oauth_html(StatusCode::SERVICE_UNAVAILABLE, HTML_OAUTH_ERROR);
             };
             let url = format!("{}/api/v2/oauth/token", broker.cfg.anilist_base);
@@ -1336,6 +1532,7 @@ async fn session_callback(
                 broker.cfg.mal_client_id.as_deref(),
                 broker.cfg.mal_client_secret.as_ref(),
             ) else {
+                remove_if_exchanging(&broker, &key);
                 return oauth_html(StatusCode::SERVICE_UNAVAILABLE, HTML_OAUTH_ERROR);
             };
             let url = format!("{}/v1/oauth2/token", broker.cfg.mal_base);
@@ -1347,7 +1544,7 @@ async fn session_callback(
                 form.append_pair("redirect_uri", &redirect_uri);
                 form.append_pair("code", &auth_code);
                 if let Some(ref verifier) = code_verifier {
-                    form.append_pair("code_verifier", verifier);
+                    form.append_pair("code_verifier", verifier.expose_secret());
                 }
                 form.finish()
             };
@@ -1365,35 +1562,39 @@ async fn session_callback(
         }
     };
 
-    let Ok(resp) = exchange_resp else {
-        warn!(
-            provider = provider.as_str(),
-            "OAuth code exchange request failed"
-        );
-        let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.remove(&key);
-        return oauth_html(StatusCode::BAD_GATEWAY, HTML_OAUTH_ERROR);
+    let resp = match exchange_resp {
+        Ok(r) => r,
+        Err(e) => {
+            Metrics::inc(&broker.metrics.oauth.upstream_errors_total);
+            warn!(
+                provider = provider.as_str(),
+                reason = classify_reqwest_err(&e),
+                "OAuth code exchange request failed"
+            );
+            remove_if_exchanging(&broker, &key);
+            return oauth_html(StatusCode::BAD_GATEWAY, HTML_OAUTH_ERROR);
+        }
     };
 
     if !resp.status().is_success() {
+        Metrics::inc(&broker.metrics.oauth.upstream_errors_total);
         warn!(
             provider = provider.as_str(),
             status = resp.status().as_u16(),
             "OAuth code exchange returned non-success status"
         );
-        let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.remove(&key);
+        remove_if_exchanging(&broker, &key);
         return oauth_html(StatusCode::BAD_GATEWAY, HTML_OAUTH_ERROR);
     }
 
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.remove(&key);
+        Metrics::inc(&broker.metrics.oauth.upstream_errors_total);
+        remove_if_exchanging(&broker, &key);
         return oauth_html(StatusCode::BAD_GATEWAY, HTML_OAUTH_ERROR);
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.remove(&key);
+        Metrics::inc(&broker.metrics.oauth.upstream_errors_total);
+        remove_if_exchanging(&broker, &key);
         return oauth_html(StatusCode::BAD_GATEWAY, HTML_OAUTH_ERROR);
     };
 
@@ -1403,8 +1604,8 @@ async fn session_callback(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
     else {
-        let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.remove(&key);
+        Metrics::inc(&broker.metrics.oauth.upstream_errors_total);
+        remove_if_exchanging(&broker, &key);
         return oauth_html(StatusCode::BAD_GATEWAY, HTML_OAUTH_ERROR);
     };
 
@@ -1412,7 +1613,7 @@ async fn session_callback(
         .get("refresh_token")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| SecretString::from(s.to_string()));
     let expires_in = v.get("expires_in").and_then(Value::as_u64);
     let created_at = v.get("created_at").and_then(Value::as_u64);
     let token_type = v
@@ -1428,7 +1629,7 @@ async fn session_callback(
             OAuthSession {
                 poll_secret_hash,
                 state: SessionState::Authorized {
-                    access_token,
+                    access_token: SecretString::from(access_token),
                     refresh_token,
                     expires_in,
                     created_at,
@@ -1438,6 +1639,7 @@ async fn session_callback(
             },
         );
     }
+    Metrics::inc(&broker.metrics.oauth.sessions_authorized_total);
 
     oauth_html(StatusCode::OK, HTML_OAUTH_CONNECTED)
 }
@@ -1482,8 +1684,8 @@ async fn session_poll(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_poll_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), false) {
+        return resp;
     }
     let configured = match provider {
         SessionProvider::Trakt => broker.trakt_configured(),
@@ -1529,7 +1731,9 @@ async fn session_poll(
     }
 
     match sess.state {
-        SessionState::Pending { .. } => oauth_json(StatusCode::OK, json!({ "status": "pending" })),
+        SessionState::Pending { .. } | SessionState::Exchanging => {
+            oauth_json(StatusCode::OK, json!({ "status": "pending" }))
+        }
         SessionState::Denied => {
             map.remove(&key);
             oauth_json(StatusCode::OK, json!({ "status": "denied" }))
@@ -1550,8 +1754,8 @@ async fn session_poll(
                         StatusCode::OK,
                         json!({
                             "status": "authorized",
-                            "access_token": access_token,
-                            "refresh_token": refresh_token,
+                            "access_token": access_token.expose_secret(),
+                            "refresh_token": refresh_token.as_ref().map(ExposeSecret::expose_secret),
                             "expires_in": expires_in,
                             "created_at": created_at,
                             "client_id": broker.cfg.trakt_client_id,
@@ -1561,8 +1765,8 @@ async fn session_poll(
                         StatusCode::OK,
                         json!({
                             "status": "authorized",
-                            "access_token": access_token,
-                            "refresh_token": refresh_token,
+                            "access_token": access_token.expose_secret(),
+                            "refresh_token": refresh_token.as_ref().map(ExposeSecret::expose_secret),
                             "expires_in": expires_in,
                             "token_type": token_type,
                         }),
@@ -1580,8 +1784,8 @@ async fn mal_refresh(
     headers: HeaderMap,
     body: Body,
 ) -> Response<Body> {
-    if !broker.check_start_rate(&headers, peer.map(|Extension(c)| c.0)) {
-        return oauth_rate_limited(2);
+    if let Err(resp) = broker.guard_api_request(&headers, peer.map(|Extension(c)| c.0), true) {
+        return resp;
     }
     let req: RefreshTokenBody = match parse_json_body(&headers, body).await {
         Ok(v) => v,
@@ -1599,6 +1803,11 @@ async fn mal_refresh(
         broker.cfg.mal_client_secret.as_ref(),
     ) else {
         return provider_not_configured();
+    };
+
+    let _permit = match broker.acquire_upstream_permit().await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let url = format!("{}/v1/oauth2/token", broker.cfg.mal_base);
@@ -1624,7 +1833,7 @@ async fn mal_refresh(
         .await
     {
         Ok(r) => r,
-        Err(_) => return oauth_upstream_error("mal"),
+        Err(e) => return broker.upstream_error("mal", classify_reqwest_err(&e)),
     };
 
     let status = resp.status().as_u16();
@@ -1635,13 +1844,13 @@ async fn mal_refresh(
         );
     }
     if status != 200 {
-        return oauth_upstream_error("mal");
+        return broker.upstream_error("mal", format!("http_{status}"));
     }
     let Ok(bytes) = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await else {
-        return oauth_upstream_error("mal");
+        return broker.upstream_error("mal", "response_too_large");
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return oauth_upstream_error("mal");
+        return broker.upstream_error("mal", "invalid_json");
     };
     oauth_json(
         StatusCode::OK,
@@ -1707,12 +1916,27 @@ fn provider_not_configured() -> Response<Body> {
     )
 }
 
-fn oauth_upstream_error(provider: &'static str) -> Response<Body> {
-    warn!(provider, "OAuth upstream request failed");
-    oauth_json(
-        StatusCode::BAD_GATEWAY,
-        json!({ "error": "upstream_error" }),
-    )
+fn classify_reqwest_err(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_redirect() {
+        "redirect"
+    } else {
+        "transport"
+    }
+}
+
+fn oauth_overloaded(retry_after_secs: u64) -> Response<Body> {
+    let mut resp = oauth_json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "error": "oauth_overloaded" }),
+    );
+    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
 }
 
 fn oauth_rate_limited(retry_after_secs: u64) -> Response<Body> {
@@ -1741,13 +1965,33 @@ async fn reject_oversized_empty_body(
             json!({ "error": "payload_too_large" }),
         ));
     }
-    if to_bytes(body, MAX_OAUTH_REQ_BYTES).await.is_err() {
+    let Ok(bytes) = to_bytes(body, MAX_OAUTH_REQ_BYTES).await else {
         return Err(oauth_json(
             StatusCode::PAYLOAD_TOO_LARGE,
             json!({ "error": "payload_too_large" }),
         ));
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
     }
-    Ok(())
+    // Non-empty bodies on `/start` & `/device/code` must be JSON objects (blocks CORS-simple text/plain POSTs).
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+    if !is_json {
+        return Err(oauth_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "expected_json_content_type" }),
+        ));
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(_)) => Ok(()),
+        _ => Err(oauth_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid_json" }),
+        )),
+    }
 }
 
 async fn parse_json_body<T: DeserializeOwned>(

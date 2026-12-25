@@ -327,12 +327,21 @@ const TVDB_UPDATES_SINCE_BUCKET_SECS: i64 = 900;
 const TVDB_UPDATES_MAX_AGE_SECS: i64 = 90 * 24 * 3600;
 /// Maximum future clock skew tolerated on `/v4/updates?since=` (1 hour; clamped to `now`).
 const TVDB_UPDATES_MAX_FUTURE_SKEW_SECS: i64 = 3600;
+/// Reject absurdly large raw query strings before parsing to prevent CPU churn from garbage params.
+const MAX_RAW_QUERY_BYTES: usize = 2048;
 
 /// Validates and canonicalizes a TMDB v3 path (without the leading `/3`) and raw query string.
 pub fn canonicalize_tmdb_request(
     raw_path: &str,
     raw_query: Option<&str>,
 ) -> Result<CanonicalRequest, AllowlistError> {
+    if let Some(qs) = raw_query
+        && qs.len() > MAX_RAW_QUERY_BYTES
+    {
+        return Err(AllowlistError::BadRequest(
+            "Query string exceeds maximum length".to_string(),
+        ));
+    }
     let trimmed = raw_path.trim_matches('/');
     let segments: Vec<&str> = if trimmed.is_empty() {
         Vec::new()
@@ -628,6 +637,13 @@ pub fn canonicalize_tvdb_request_at(
     raw_query: Option<&str>,
     now_unix: i64,
 ) -> Result<CanonicalRequest, AllowlistError> {
+    if let Some(qs) = raw_query
+        && qs.len() > MAX_RAW_QUERY_BYTES
+    {
+        return Err(AllowlistError::BadRequest(
+            "Query string exceeds maximum length".to_string(),
+        ));
+    }
     let trimmed = raw_path.trim_matches('/');
     let segments: Vec<&str> = if trimmed.is_empty() {
         Vec::new()
@@ -1777,5 +1793,18 @@ mod tests {
             dtv.cache_key,
             "/discover/tv?language=en-US&sort_by=first_air_date.desc&with_companies=420&with_keywords=9715"
         );
+    }
+
+    #[test]
+    fn rejects_oversized_raw_query_strings() {
+        let huge_qs = format!("query=matrix&junk={}", "a".repeat(MAX_RAW_QUERY_BYTES + 1));
+        assert!(matches!(
+            canonicalize_tmdb_request("search/movie", Some(&huge_qs)),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tvdb_request_at("search", Some(&huge_qs), 1_700_000_000),
+            Err(AllowlistError::BadRequest(_))
+        ));
     }
 }

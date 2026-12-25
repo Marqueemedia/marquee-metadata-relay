@@ -164,7 +164,14 @@ impl AppState {
             )?),
             None => None,
         };
-        let oauth = OAuthBroker::new(cfg.oauth.clone(), cfg.trust_cf_header, cfg.trust_xff_header)?;
+        let oauth = OAuthBroker::new(
+            cfg.oauth.clone(),
+            Arc::clone(&metrics),
+            cfg.trust_cf_header,
+            cfg.trust_xff_header,
+            cfg.block_browser_hotlink,
+            cfg.relay_auth_token.clone(),
+        )?;
         let singleflight = Arc::new(Singleflight::with_tracker(tasks.clone()));
         let capacity_limits = CapacityLimits {
             l1_max_bytes: cfg.l1_max_bytes.max(1024 * 1024),
@@ -260,27 +267,49 @@ async fn record_http_status_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response<Body> {
-    let provider = {
+    enum MetricRoute {
+        Provider(ProviderKind),
+        OAuth,
+        Other,
+    }
+    let route = {
         let p = req.uri().path();
         if p.starts_with("/3/") {
-            Some(ProviderKind::Tmdb)
+            MetricRoute::Provider(ProviderKind::Tmdb)
         } else if p.starts_with("/v4/") {
-            Some(ProviderKind::Tvdb)
+            MetricRoute::Provider(ProviderKind::Tvdb)
+        } else if p.starts_with("/oauth/") {
+            MetricRoute::OAuth
         } else {
-            None
+            MetricRoute::Other
         }
     };
+    if matches!(route, MetricRoute::OAuth) {
+        Metrics::inc(&state.metrics.oauth.requests_total);
+    }
     let resp = next.run(req).await;
-    if let Some(kind) = provider {
-        kind.metrics(&state.metrics)
-            .record_http_status(resp.status().as_u16());
+    match route {
+        MetricRoute::Provider(kind) => kind
+            .metrics(&state.metrics)
+            .record_http_status(resp.status().as_u16()),
+        MetricRoute::OAuth => state
+            .metrics
+            .oauth
+            .record_http_status(resp.status().as_u16()),
+        MetricRoute::Other => {}
     }
     resp
 }
 
 async fn root_info(State(state): State<AppState>) -> impl IntoResponse {
     (
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
         Json(json!({
             "service": "marquee-metadata-relay",
             "version": env!("CARGO_PKG_VERSION"),
@@ -288,6 +317,7 @@ async fn root_info(State(state): State<AppState>) -> impl IntoResponse {
                 "tmdb": state.tmdb_upstream.is_some(),
                 "tvdb": state.tvdb_upstream.is_some(),
             },
+            "oauth_providers": state.oauth.providers_status(),
             "attribution": [
                 "This product uses the TMDB API but is not endorsed or certified by TMDB.",
                 "TV series metadata and artwork provided by TheTVDB (https://thetvdb.com/)."
@@ -305,7 +335,13 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     };
     (
         status,
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
         Json(json!({
             "ok": db_ok,
             "db_ok": db_ok,
@@ -340,7 +376,13 @@ async fn metrics_handler(
     {
         return (
             StatusCode::UNAUTHORIZED,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            [
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+            ],
         )
             .into_response();
     }
@@ -390,6 +432,9 @@ async fn metrics_handler(
         tvdb_daily_quota_used,
         tvdb_daily_quota_limit,
         tvdb_jwt_expires_in_secs,
+        oauth_active_sessions: state.oauth.active_sessions(),
+        oauth_inflight: state.oauth.inflight_active(),
+        oauth_inflight_limit: state.oauth.inflight_limit(),
     });
 
     if wants_prometheus(&headers, raw_query.as_deref()) {
@@ -401,6 +446,10 @@ async fn metrics_handler(
                     HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
                 ),
                 (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
             ],
             snap.to_prometheus_text(),
         )
@@ -408,7 +457,13 @@ async fn metrics_handler(
     }
 
     (
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
         Json(snap),
     )
         .into_response()
@@ -482,6 +537,17 @@ async fn proxy_provider(
     let pm = provider.metrics(&state.metrics);
     Metrics::inc(&pm.requests_total);
 
+    let client_ip = extract_client_ip(
+        &headers,
+        peer.map(|Extension(c)| c.0),
+        state.trust_cf_header,
+        state.trust_xff_header,
+    );
+    if !state.limiters.check_ip_hit(client_ip) {
+        Metrics::inc(&pm.rate_limited_hit);
+        return rate_limited_response(Limiters::jittered_retry_after(1));
+    }
+
     let is_private = state.relay_auth_token.is_some();
     if let Some(ref expected) = state.relay_auth_token
         && !verify_bearer(&headers, expected)
@@ -521,17 +587,6 @@ async fn proxy_provider(
             Metrics::inc(&pm.rejected_forbidden);
             return json_error(StatusCode::FORBIDDEN, "Missing or invalid User-Agent");
         }
-    }
-
-    let client_ip = extract_client_ip(
-        &headers,
-        peer.map(|Extension(c)| c.0),
-        state.trust_cf_header,
-        state.trust_xff_header,
-    );
-    if !state.limiters.check_ip_hit(client_ip) {
-        Metrics::inc(&pm.rate_limited_hit);
-        return rate_limited_response(Limiters::jittered_retry_after(1));
     }
 
     let canonical_res = match provider {
@@ -781,6 +836,14 @@ async fn fetch_and_store(
         return Err(FetchError::CircuitOpen(retry_secs));
     }
 
+    let _permit = match (provider, is_swr) {
+        (ProviderKind::Tmdb, false) => state.limiters.acquire_tmdb_upstream().await,
+        (ProviderKind::Tvdb, false) => state.limiters.acquire_tvdb_upstream().await,
+        (ProviderKind::Tmdb, true) => state.limiters.acquire_tmdb_upstream_swr().await,
+        (ProviderKind::Tvdb, true) => state.limiters.acquire_tvdb_upstream_swr().await,
+    }
+    .ok_or(FetchError::Overloaded)?;
+
     let quota = provider.quota(&state.limiters);
     if let Err(retry_secs) = quota.try_consume(unix_now()) {
         warn!(
@@ -790,14 +853,6 @@ async fn fetch_and_store(
         );
         return Err(FetchError::QuotaExceeded(retry_secs));
     }
-
-    let _permit = match (provider, is_swr) {
-        (ProviderKind::Tmdb, false) => state.limiters.acquire_tmdb_upstream().await,
-        (ProviderKind::Tvdb, false) => state.limiters.acquire_tvdb_upstream().await,
-        (ProviderKind::Tmdb, true) => state.limiters.acquire_tmdb_upstream_swr().await,
-        (ProviderKind::Tvdb, true) => state.limiters.acquire_tvdb_upstream_swr().await,
-    }
-    .ok_or(FetchError::Overloaded)?;
 
     Metrics::inc(&pm.upstream_requests);
 
@@ -1030,7 +1085,13 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 fn json_error(status: StatusCode, message: &str) -> Response<Body> {
     (
         status,
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
         Json(json!({
             "status_code": status.as_u16(),
             "status_message": message,
@@ -1058,7 +1119,7 @@ fn overloaded_response(retry_after_secs: u64) -> Response<Body> {
     resp
 }
 
-fn verify_bearer(headers: &HeaderMap, expected: &SecretString) -> bool {
+pub(crate) fn verify_bearer(headers: &HeaderMap, expected: &SecretString) -> bool {
     let Some(raw) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

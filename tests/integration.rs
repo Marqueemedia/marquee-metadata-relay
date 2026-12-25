@@ -2828,3 +2828,239 @@ async fn oauth_trakt_pkce_public_client_callback_poll_and_refresh() {
     assert_eq!(ref_ok["access_token"], "trakt-pkce-at-2");
     assert_eq!(ref_ok["refresh_token"], "trakt-pkce-rt-2");
 }
+
+#[tokio::test]
+async fn oauth_callback_prevents_concurrent_toctou_race_and_enforces_security_guards() {
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    // Delay the token exchange slightly so a duplicate concurrent callback arrives mid-flight.
+    Mock::given(method("POST"))
+        .and(path("/api/v2/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(120))
+                .set_body_json(json!({
+                    "access_token": "ani-race-safe-token",
+                    "expires_in": 31536000,
+                    "token_type": "Bearer"
+                })),
+        )
+        .expect(1) // Must ONLY be called once even with 2 concurrent callbacks!
+        .mount(&mock)
+        .await;
+
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.relay_auth_token = Some(SecretString::from("beta-secret-token"));
+    cfg.block_browser_hotlink = true;
+    cfg.oauth.anilist_client_id = Some("ani-cid".to_string());
+    cfg.oauth.anilist_client_secret = Some(SecretString::from("ani-sec"));
+    cfg.oauth.anilist_base = mock.uri();
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    // 1. Private-mode relay enforces RELAY_AUTH_TOKEN on /oauth/providers and /oauth/*/start.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/providers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Browser Origin/Referer hotlinking is blocked with 403 on programmatic OAuth API endpoints.
+    let hotlink = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/anilist/start")
+                .header(http_header::AUTHORIZATION, "Bearer beta-secret-token")
+                .header(http_header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hotlink.status(), StatusCode::FORBIDDEN);
+
+    // 3. Non-JSON text/plain POST body to /start is rejected with 400 (stops CORS-simple CSRF).
+    let text_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/anilist/start")
+                .header(http_header::AUTHORIZATION, "Bearer beta-secret-token")
+                .header(http_header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("junk=1"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text_post.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Authenticated /start succeeds.
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/anilist/start")
+                .header(http_header::AUTHORIZATION, "Bearer beta-secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let started: Value =
+        serde_json::from_slice(&start_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let state_tok = started["state"].as_str().unwrap().to_string();
+    let poll_secret = started["poll_secret"].as_str().unwrap().to_string();
+
+    // 5. Browser redirect /callback does NOT require RELAY_AUTH_TOKEN and tolerates Referer.
+    //    Fire TWO concurrent callbacks with the same state to verify atomic `Pending -> Exchanging`:
+    //    only 1 upstream token exchange occurs, the duplicate gets 400, and the valid token survives!
+    let cb_uri = format!("/oauth/anilist/callback?code=single-use-code&state={state_tok}");
+    let app1 = app.clone();
+    let app2 = app.clone();
+    let uri1 = cb_uri.clone();
+    let uri2 = cb_uri;
+    let (r1, r2) = tokio::join!(
+        async move {
+            app1.oneshot(
+                Request::builder()
+                    .uri(uri1)
+                    .header(http_header::REFERER, "https://anilist.co/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        },
+        async move {
+            app2.oneshot(
+                Request::builder()
+                    .uri(uri2)
+                    .header(http_header::REFERER, "https://anilist.co/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    );
+    let mut statuses = [r1.status(), r2.status()];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
+
+    // 6. Authenticated poll still delivers the authorized token cleanly.
+    let poll_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/anilist/poll")
+                .header(http_header::AUTHORIZATION, "Bearer beta-secret-token")
+                .header(http_header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "state": state_tok, "poll_secret": poll_secret }))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_resp.status(), StatusCode::OK);
+    let polled: Value =
+        serde_json::from_slice(&poll_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(polled["status"], "authorized");
+    assert_eq!(polled["access_token"], "ani-race-safe-token");
+
+    // 7. Prometheus /metrics exposes OAuth telemetry.
+    let metrics_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics?format=prometheus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let prom = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom.contains("marquee_relay_oauth_sessions_started_total 1"));
+    assert!(prom.contains("marquee_relay_oauth_sessions_authorized_total 1"));
+    assert!(prom.contains("marquee_relay_oauth_active_sessions 0"));
+}
+
+#[tokio::test]
+async fn overload_shedding_does_not_burn_daily_upstream_quota() {
+    let mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/movie/1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(300))
+                .set_body_json(json!({ "id": 1 })),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/movie/3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 3 })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut cfg = test_config(mock.uri(), None, &db_dir);
+    cfg.max_inflight_tmdb = 1;
+    cfg.upstream_max_wait = Duration::from_millis(80);
+    cfg.tmdb_daily_quota = 2;
+
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state.clone());
+
+    // Start slow request #1 (holds the only TMDB permit); request #2 is shed with 503 Overloaded.
+    let app1 = app.clone();
+    let app2 = app.clone();
+    let (r1, r2) = tokio::join!(
+        async move { send_get(&app1, "/3/movie/1").await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            send_get(&app2, "/3/movie/2").await
+        }
+    );
+    assert_eq!(r1.0, StatusCode::OK);
+    assert_eq!(r2.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Shed request #2 must NOT have consumed daily quota — only 1/2 should be used,
+    // so request #3 succeeds (2/2).
+    let (used_after_shed, limit) = state.limiters.tmdb_quota().snapshot(unix_now());
+    assert_eq!(used_after_shed, 1);
+    assert_eq!(limit, 2);
+
+    let (st3, _, body3) = send_get(&app, "/3/movie/3").await;
+    assert_eq!(st3, StatusCode::OK);
+    assert_eq!(body3["id"], 3);
+}
