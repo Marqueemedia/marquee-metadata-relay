@@ -583,8 +583,13 @@ pub fn canonicalize_tmdb_request(
             if key == "api_key" || !allowed_params.contains(&key) {
                 continue;
             }
-            if let Some(clean_val) = normalize_param(key, v.as_ref(), allowed_append)? {
-                normalized.insert(key.to_string(), clean_val);
+            match normalize_param(key, v.as_ref(), allowed_append)? {
+                Some(clean_val) => {
+                    normalized.insert(key.to_string(), clean_val);
+                }
+                None => {
+                    normalized.remove(key);
+                }
             }
         }
     }
@@ -741,17 +746,19 @@ pub fn canonicalize_tvdb_request_at(
                 continue;
             }
             if key == "q" {
-                if let Some(clean_val) =
-                    normalize_tvdb_param(&upstream_path, "query", v.as_ref(), now_unix)?
-                {
-                    legacy_q = Some(clean_val);
+                match normalize_tvdb_param(&upstream_path, "query", v.as_ref(), now_unix)? {
+                    Some(clean_val) => legacy_q = Some(clean_val),
+                    None => legacy_q = None,
                 }
                 continue;
             }
-            if let Some(clean_val) =
-                normalize_tvdb_param(&upstream_path, key, v.as_ref(), now_unix)?
-            {
-                normalized.insert(key.to_string(), clean_val);
+            match normalize_tvdb_param(&upstream_path, key, v.as_ref(), now_unix)? {
+                Some(clean_val) => {
+                    normalized.insert(key.to_string(), clean_val);
+                }
+                None => {
+                    normalized.remove(key);
+                }
             }
         }
     }
@@ -1806,5 +1813,28 @@ mod tests {
             canonicalize_tvdb_request_at("search", Some(&huge_qs), 1_700_000_000),
             Err(AllowlistError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn duplicate_default_query_param_overrides_previous_value() {
+        let page_reset =
+            canonicalize_tmdb_request("movie/popular", Some("page=2&page=1&language=en-US"))
+                .unwrap();
+        assert_eq!(page_reset.cache_key, "/movie/popular?language=en-US");
+
+        let adult_reset = canonicalize_tmdb_request(
+            "search/movie",
+            Some("query=dune&include_adult=true&include_adult=false"),
+        )
+        .unwrap();
+        assert_eq!(adult_reset.cache_key, "/search/movie?query=dune");
+
+        let short_reset = canonicalize_tvdb_request_at(
+            "series/81189/extended",
+            Some("short=true&short=false"),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(short_reset.cache_key, "tvdb:/series/81189/extended");
     }
 }

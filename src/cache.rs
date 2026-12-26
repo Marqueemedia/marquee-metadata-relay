@@ -436,6 +436,43 @@ impl CacheStore {
         })
     }
 
+    /// Read-only cache lookup used by the admin probe endpoint. Never promotes L2 rows into L1,
+    /// never invalidates L1 entries, and never queues `last_hit_at` touches.
+    pub async fn peek(&self, key: &str, now: i64, check_l2: bool) -> Option<CacheHit> {
+        if let Some(entry) = self.l1.get(key).await {
+            if entry.is_fresh(now) {
+                return Some(CacheHit {
+                    entry,
+                    tier: CacheTier::L1,
+                    is_stale: false,
+                });
+            }
+            if entry.is_usable_stale(now) {
+                return Some(CacheHit {
+                    entry,
+                    tier: CacheTier::L1,
+                    is_stale: true,
+                });
+            }
+            return None;
+        }
+
+        if !check_l2 {
+            return None;
+        }
+
+        let entry = self.fetch_l2_row(key).await?;
+        if now >= entry.stale_until {
+            return None;
+        }
+        let is_stale = !entry.is_fresh(now);
+        Some(CacheHit {
+            entry,
+            tier: CacheTier::L2,
+            is_stale,
+        })
+    }
+
     /// Returns an expired `200 OK` entry still present in SQLite as a `STALE-IF-ERROR` fallback
     /// when upstream is unreachable or failing. Never returns expired `404` rows.
     pub async fn get_stale_fallback(&self, key: &str) -> Option<Arc<CachedEntry>> {
@@ -927,14 +964,28 @@ impl CacheStore {
     }
 
     /// Returns cached L2 stats refreshed at most once every 30s so `/metrics` scrapes never
-    /// run `SELECT COUNT(*)` against a large SQLite table on every request.
+    /// run `SELECT COUNT(*)` against a large SQLite table on every request or stampede concurrently.
     pub async fn cached_l2_stats(&self) -> L2Stats {
         let now = unix_now();
-        let last = self.l2_stats.refreshed_at.load(Ordering::Relaxed);
+        let last = self.l2_stats.refreshed_at.load(Ordering::Acquire);
         if now - last >= STATS_CACHE_TTL_SECS
-            && let Ok(fresh) = self.refresh_l2_stats(now).await
+            && self
+                .l2_stats
+                .refreshed_at
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         {
-            return fresh;
+            match self.refresh_l2_stats(now).await {
+                Ok(fresh) => return fresh,
+                Err(_) => {
+                    let _ = self.l2_stats.refreshed_at.compare_exchange(
+                        now,
+                        last,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
         }
         L2Stats {
             entries: self.l2_stats.entries.load(Ordering::Relaxed),

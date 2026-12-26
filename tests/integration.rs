@@ -3064,3 +3064,509 @@ async fn overload_shedding_does_not_burn_daily_upstream_quota() {
     assert_eq!(st3, StatusCode::OK);
     assert_eq!(body3["id"], 3);
 }
+
+#[tokio::test]
+async fn tmdb_and_tvdb_invalidators_do_not_re_invalidate_seen_items() {
+    let tmdb_mock = MockServer::start().await;
+    let tvdb_mock = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+    let now = unix_now();
+
+    // TMDB returns the same movie 550 on two consecutive hourly ticks on the same UTC date.
+    Mock::given(method("GET"))
+        .and(path("/movie/changes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "id": 550 }],
+            "page": 1,
+            "total_pages": 1
+        })))
+        .expect(2)
+        .mount(&tmdb_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/changes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [],
+            "page": 1,
+            "total_pages": 1
+        })))
+        .expect(2)
+        .mount(&tmdb_mock)
+        .await;
+
+    // TVDB returns the same series 100 update with timestamp <= watermark on the second tick.
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "token": "jwt-dedup" }
+        })))
+        .expect(1)
+        .mount(&tvdb_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/updates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "recordId": 100, "timeStamp": now - 120 }],
+            "links": { "next": null }
+        })))
+        .expect(2)
+        .mount(&tvdb_mock)
+        .await;
+
+    let cfg = test_config(tmdb_mock.uri(), Some(tvdb_mock.uri()), &db_dir);
+    let state = AppState::from_config(&cfg).await.unwrap();
+
+    let mk = || {
+        Arc::new(CachedEntry::from_plain_json(200, br#"{"ok":true}"#, now, 86400, 86400).unwrap())
+    };
+    state.cache.put("/movie/550".to_string(), mk(), true).await;
+    state
+        .cache
+        .put("tvdb:/series/100/extended".to_string(), mk(), true)
+        .await;
+
+    // First sync invalidates both entries.
+    assert_eq!(sync_tmdb_changes_once(&state).await.unwrap(), 1);
+    assert_eq!(sync_tvdb_updates_once(&state).await.unwrap(), 1);
+
+    // Simulate both entries being freshly re-fetched after the first sync.
+    state.cache.put("/movie/550".to_string(), mk(), true).await;
+    state
+        .cache
+        .put("tvdb:/series/100/extended".to_string(), mk(), true)
+        .await;
+
+    // Second sync on the same day / same 15m bucket must NOT re-invalidate either entry.
+    assert_eq!(sync_tmdb_changes_once(&state).await.unwrap(), 0);
+    assert_eq!(sync_tvdb_updates_once(&state).await.unwrap(), 0);
+
+    assert!(
+        !state
+            .cache
+            .get("/movie/550", now + 1, true)
+            .await
+            .unwrap()
+            .is_stale
+    );
+    assert!(
+        !state
+            .cache
+            .get("tvdb:/series/100/extended", now + 1, true)
+            .await
+            .unwrap()
+            .is_stale
+    );
+}
+
+#[tokio::test]
+async fn oauth_responses_are_never_gzipped_and_oversized_callback_query_is_rejected() {
+    let db_dir = TempDir::new().unwrap();
+    let mut cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    cfg.oauth.anilist_client_id = Some("ani-cid".to_string());
+    cfg.oauth.anilist_client_secret = Some(SecretString::from("ani-sec"));
+
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    // GET /oauth/providers with Accept-Encoding: gzip must NOT emit Content-Encoding: gzip.
+    let prov = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/oauth/providers")
+                .header(http_header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prov.status(), StatusCode::OK);
+    assert!(prov.headers().get(http_header::CONTENT_ENCODING).is_none());
+
+    // POST /oauth/anilist/start (~300 byte JSON) with Accept-Encoding: gzip must NOT be compressed.
+    let started = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/anilist/start")
+                .header(http_header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    assert!(
+        started
+            .headers()
+            .get(http_header::CONTENT_ENCODING)
+            .is_none()
+    );
+
+    // Oversized (>4 KiB) callback query string is rejected before parsing with 400.
+    let huge_cb = format!("/oauth/anilist/callback?state={}", "a".repeat(5000));
+    let cb = app
+        .oneshot(Request::builder().uri(huge_cb).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn root_content_negotiation_serves_json_for_api_and_html_status_for_browsers() {
+    let db_dir = TempDir::new().unwrap();
+    let cfg = test_config("http://127.0.0.1:1".to_string(), None, &db_dir);
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    // Default / curl / explicit json -> JSON response unchanged, with Vary: Accept.
+    for accept in [None, Some("*/*"), Some("application/json")] {
+        let mut req = Request::builder().uri("/");
+        if let Some(a) = accept {
+            req = req.header(http_header::ACCEPT, a);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(http_header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("application/json"), "expected json, got {ct}");
+        assert_eq!(
+            resp.headers()
+                .get(http_header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["service"], "marquee-metadata-relay");
+    }
+
+    // Browser Accept: text/html without cf-ray -> self-contained HTML status page with Admin CTA.
+    let html_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(http_header::ACCEPT, "text/html,application/xhtml+xml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let csp = html_resp
+        .headers()
+        .get(http_header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("default-src 'none'"));
+    assert_eq!(
+        html_resp
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    let html = String::from_utf8(
+        html_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("All Systems Operational"));
+    assert!(html.contains("Open Admin Dashboard"));
+
+    // Public request carrying cf-ray hides the local admin dashboard CTA.
+    let cf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/?format=html")
+                .header("cf-ray", "abc123-YYZ")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cf_resp.status(), StatusCode::OK);
+    let cf_html = String::from_utf8(
+        cf_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!cf_html.contains("Open Admin Dashboard"));
+
+    // Explicit ?format=json overrides browser Accept header.
+    let force_json = app
+        .oneshot(
+            Request::builder()
+                .uri("/?format=json")
+                .header(http_header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(force_json.status(), StatusCode::OK);
+    let ct = force_json
+        .headers()
+        .get(http_header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("application/json"));
+}
+
+#[tokio::test]
+async fn dashboard_serves_assets_with_strict_csp_and_protects_probe_with_metrics_token() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/movie/550"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 550,
+            "title": "Fight Club"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let mut cfg = test_config(mock_server.uri(), None, &db_dir);
+    cfg.metrics_token = Some(SecretString::from("dash-secret-123"));
+    let state = AppState::from_config(&cfg).await.unwrap();
+    let app = build_router(state);
+
+    // Embedded assets serve with expected MIME types and security headers.
+    for (uri, expected_ct) in [
+        ("/dashboard", "text/html"),
+        ("/dashboard/", "text/html"),
+        ("/dashboard/styles.css", "text/css"),
+        ("/dashboard/theme-init.js", "application/javascript"),
+        ("/dashboard/app.js", "application/javascript"),
+        ("/dashboard/favicon.svg", "image/svg+xml"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "asset {uri}");
+        let ct = resp
+            .headers()
+            .get(http_header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains(expected_ct), "asset {uri} ct={ct}");
+        assert_eq!(
+            resp.headers()
+                .get(http_header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        if uri == "/dashboard" {
+            let csp = resp
+                .headers()
+                .get(http_header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("require-trusted-types-for 'script'"));
+            assert!(csp.contains("script-src 'self'"));
+        }
+    }
+
+    // Cross-site Fetch Metadata rejected BEFORE auth (403).
+    let xsite = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard/api/probe?path=/3/movie/550")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(xsite.status(), StatusCode::FORBIDDEN);
+
+    // Missing METRICS_TOKEN rejected with 401.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard/api/probe?path=/3/movie/550")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Dry-run probe canonicalizes allowed route without hitting upstream.
+    let dry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard/api/probe?path=%2F3%2Fmovie%2F550%3Flanguage%3Den-us%26api_key%3Dignored")
+                .header(http_header::AUTHORIZATION, "Bearer dash-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry.status(), StatusCode::OK);
+    let dry_json: Value =
+        serde_json::from_slice(&dry.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dry_json["allowed"], true);
+    assert_eq!(dry_json["upstream_target"], "/movie/550?language=en-US");
+    assert_eq!(dry_json["cache_state"], "MISS (not cached)");
+
+    // Dry-run probe reports disallowed route cleanly.
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard/api/probe?path=%2F3%2Faccount")
+                .header(http_header::AUTHORIZATION, "Bearer dash-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let denied_json: Value =
+        serde_json::from_slice(&denied.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(denied_json["allowed"], false);
+    assert_eq!(denied_json["status_code"], 404);
+
+    // Live probe fetches once, caches, and subsequent dry-run sees HIT-L1 without mutating upstream.
+    let live = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard/api/probe?path=%2F3%2Fmovie%2F550%3Flanguage%3Den-US&live=true")
+                .header(http_header::AUTHORIZATION, "Bearer dash-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    let live_json: Value =
+        serde_json::from_slice(&live.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(live_json["allowed"], true);
+    assert_eq!(live_json["cache_state"], "MISS");
+    assert_eq!(live_json["upstream_status"], 200);
+    assert!(
+        live_json["preview"]
+            .as_str()
+            .unwrap()
+            .contains("Fight Club")
+    );
+
+    let cached_dry = app
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard/api/probe?path=%2F3%2Fmovie%2F550%3Flanguage%3Den-US")
+                .header(http_header::AUTHORIZATION, "Bearer dash-secret-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cached_dry_json: Value =
+        serde_json::from_slice(&cached_dry.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(cached_dry_json["cache_state"], "HIT-L1");
+}
+
+#[tokio::test]
+async fn metrics_json_exposes_route_breakdown_and_status_counts_preserving_prometheus() {
+    let mock_server = MockServer::start().await;
+    let db_dir = TempDir::new().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/movie/101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 101 })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = test_config(mock_server.uri(), None, &db_dir);
+    let app = build_router(AppState::from_config(&cfg).await.unwrap());
+
+    let (st, _, _) = send_get(&app, "/3/movie/101").await;
+    assert_eq!(st, StatusCode::OK);
+    let (st2, cache2, _) = send_get(&app, "/3/movie/101").await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(cache2, "HIT-L1");
+
+    let (_, _, metrics_json) = send_get(&app, "/metrics").await;
+    assert!(metrics_json["route_breakdown"].is_array());
+    assert!(metrics_json["http_duration_buckets_ms"].is_array());
+    let movie_entry = metrics_json["route_breakdown"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["provider"] == "tmdb" && r["route"] == "movie_detail")
+        .expect("movie_detail route entry");
+    assert_eq!(movie_entry["hits"], 1);
+    assert_eq!(movie_entry["misses"], 1);
+    assert_eq!(movie_entry["total"], 2);
+    assert_eq!(
+        metrics_json["providers"]["tmdb"]["http_status_counts"]["2xx"],
+        2
+    );
+    assert_eq!(
+        metrics_json["providers"]["tmdb"]["http_duration_ms"]["hit"]["count"],
+        1
+    );
+    assert_eq!(
+        metrics_json["providers"]["tmdb"]["http_duration_ms"]["miss"]["count"],
+        1
+    );
+    assert!(metrics_json["oauth"]["http_status_counts"].is_object());
+
+    let prom_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics?format=prometheus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prom_resp.status(), StatusCode::OK);
+    let prom_text = String::from_utf8(
+        prom_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom_text
+            .contains("marquee_relay_route_requests_total{provider=\"tmdb\",route=\"movie_detail\",outcome=\"hit\"} 1")
+    );
+    assert!(
+        prom_text
+            .contains("marquee_relay_http_responses_total{provider=\"tmdb\",status=\"2xx\"} 2")
+    );
+}

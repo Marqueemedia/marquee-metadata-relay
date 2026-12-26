@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
@@ -14,6 +15,75 @@ use crate::upstream::classify_upstream_error;
 const META_TMDB_CHANGES_DATE: &str = "tmdb_changes_last_date";
 const MAX_PAGES_PER_RESOURCE: u32 = 10;
 const MAX_INVALIDATIONS_PER_RESOURCE: usize = 2000;
+const MAX_SEEN_IDS_PER_DAY: usize = 50_000;
+
+/// Tracks TMDB movie/TV IDs already invalidated on the current UTC date so hourly `/changes`
+/// syncs do not re-invalidate the exact same titles every hour for the rest of the day.
+#[derive(Default)]
+pub struct TmdbDailySeen {
+    inner: Mutex<DailySeenState>,
+}
+
+#[derive(Default)]
+struct DailySeenState {
+    utc_date: String,
+    movies: HashSet<i64>,
+    tv: HashSet<i64>,
+}
+
+impl TmdbDailySeen {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn filter_unseen(
+        &self,
+        utc_date: &str,
+        movies: &BTreeSet<i64>,
+        tv: &BTreeSet<i64>,
+    ) -> (Vec<i64>, Vec<i64>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.utc_date != utc_date {
+            guard.utc_date.clear();
+            guard.utc_date.push_str(utc_date);
+            guard.movies.clear();
+            guard.tv.clear();
+        }
+        let unseen_movies = movies
+            .iter()
+            .copied()
+            .filter(|id| !guard.movies.contains(id))
+            .collect();
+        let unseen_tv = tv
+            .iter()
+            .copied()
+            .filter(|id| !guard.tv.contains(id))
+            .collect();
+        (unseen_movies, unseen_tv)
+    }
+
+    pub fn mark_seen(&self, utc_date: &str, movies: &[i64], tv: &[i64]) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.utc_date != utc_date {
+            guard.utc_date.clear();
+            guard.utc_date.push_str(utc_date);
+            guard.movies.clear();
+            guard.tv.clear();
+        }
+        for &id in movies {
+            if guard.movies.len() >= MAX_SEEN_IDS_PER_DAY {
+                break;
+            }
+            guard.movies.insert(id);
+        }
+        for &id in tv {
+            if guard.tv.len() >= MAX_SEEN_IDS_PER_DAY {
+                break;
+            }
+            guard.tv.insert(id);
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct TmdbChangesResponse {
@@ -55,14 +125,13 @@ async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
         .filter(|d| is_recent_date(d, now))
         .unwrap_or(yesterday);
 
-    let mut base_paths = Vec::new();
     let mut movie_ids = BTreeSet::new();
     let mut tv_ids = BTreeSet::new();
     let mut all_exhausted = true;
 
-    for (endpoint, prefix, bucket) in [
-        ("/movie/changes", "/movie", &mut movie_ids),
-        ("/tv/changes", "/tv", &mut tv_ids),
+    for (endpoint, bucket) in [
+        ("/movie/changes", &mut movie_ids),
+        ("/tv/changes", &mut tv_ids),
     ] {
         let mut page = 1u32;
         loop {
@@ -149,13 +218,25 @@ async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
             }
             page += 1;
         }
+    }
 
-        for id in bucket.iter() {
-            base_paths.push(format!("{prefix}/{id}"));
-        }
+    // Deduplicate against IDs already invalidated earlier on the same UTC date so hourly syncs
+    // do not re-invalidate freshly re-fetched titles every hour all day.
+    let (new_movies, new_tv) = state
+        .tmdb_daily_seen
+        .filter_unseen(&today, &movie_ids, &tv_ids);
+    let mut base_paths = Vec::with_capacity(new_movies.len() + new_tv.len());
+    for id in &new_movies {
+        base_paths.push(format!("/movie/{id}"));
+    }
+    for id in &new_tv {
+        base_paths.push(format!("/tv/{id}"));
     }
 
     let invalidated = state.cache.mark_tmdb_resources_stale(&base_paths).await?;
+    state
+        .tmdb_daily_seen
+        .mark_seen(&today, &new_movies, &new_tv);
 
     if all_exhausted {
         state.cache.set_meta(META_TMDB_CHANGES_DATE, &today).await?;
@@ -226,7 +307,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m as u32, d as u32)
 }
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;

@@ -143,6 +143,12 @@ async fn main() -> Result<()> {
         tvdb_updates_sync_secs = tvdb_sync_interval.map_or(0, |d| d.as_secs()),
         tmdb_changes_sync_secs = tmdb_sync_interval.map_or(0, |d| d.as_secs()),
         private_mode = cfg.relay_auth_token.is_some(),
+        oauth_trakt = cfg.oauth.trakt_client_id.is_some(),
+        oauth_tmdb = cfg.oauth.tmdb_v4_read_token.is_some(),
+        oauth_simkl = cfg.oauth.simkl_client_id.is_some(),
+        oauth_anilist = cfg.oauth.anilist_client_id.is_some() && cfg.oauth.anilist_client_secret.is_some(),
+        oauth_mal = cfg.oauth.mal_client_id.is_some() && cfg.oauth.mal_client_secret.is_some(),
+        oauth_mdblist = cfg.oauth.mdblist_client_id.is_some(),
         "marquee-metadata-relay listening"
     );
 

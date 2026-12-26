@@ -10,3 +10,4 @@ pub mod tmdb_invalidator;
 pub mod tvdb_invalidator;
 pub mod tvdb_upstream;
 pub mod upstream;
+pub mod web;

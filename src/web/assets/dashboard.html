@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script src="/dashboard/theme-init.js"></script>
+  <title>Admin Dashboard | Marquee Metadata Relay</title>
+  <link rel="icon" type="image/svg+xml" href="/dashboard/favicon.svg">
+  <link rel="stylesheet" href="/dashboard/styles.css">
+  <script defer src="/dashboard/app.js"></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <svg class="brand-mark" width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
+          <defs>
+            <linearGradient id="hdr-grad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#4f46e5"/>
+              <stop offset="100%" stop-color="#7c3aed"/>
+            </linearGradient>
+          </defs>
+          <rect width="32" height="32" rx="8" fill="url(#hdr-grad)"/>
+          <path d="M7.5 22.5v-13h3.2l5.3 7.6 5.3-7.6h3.2v13h-3.1v-7.7l-4.2 5.9h-2.4l-4.2-5.9v7.7z" fill="#fff"/>
+          <circle cx="25.5" cy="6.5" r="2.5" fill="#34d399"/>
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name">Marquee Metadata Relay</span>
+          <span class="brand-meta">
+            <span class="pill pill-muted" id="app-version">v—</span>
+            <span class="pill pill-muted tabular" id="app-uptime">Up —</span>
+          </span>
+        </div>
+        <span class="conn-badge" id="conn-badge" data-state="connecting">
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span id="conn-text">Connecting</span>
+        </span>
+      </div>
+
+      <div class="controls-group">
+        <label for="poll-interval" class="visually-hidden">Refresh interval</label>
+        <select id="poll-interval" class="control-select" aria-label="Refresh interval">
+          <option value="2000">2s</option>
+          <option value="5000" selected>5s</option>
+          <option value="15000">15s</option>
+          <option value="30000">30s</option>
+          <option value="0">Paused</option>
+        </select>
+
+        <button type="button" id="refresh-now-btn" class="btn">Refresh</button>
+
+        <button type="button" id="theme-toggle-btn" class="btn icon-btn">
+          <span class="theme-opt theme-opt-to-dark">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+            <span class="visually-hidden">Switch to dark theme</span>
+          </span>
+          <span class="theme-opt theme-opt-to-light">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="5"/>
+              <line x1="12" y1="1" x2="12" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="23"/>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+              <line x1="1" y1="12" x2="3" y2="12"/>
+              <line x1="21" y1="12" x2="23" y2="12"/>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+            </svg>
+            <span class="visually-hidden">Switch to light theme</span>
+          </span>
+        </button>
+
+        <button type="button" id="auth-btn" class="btn">Token</button>
+        <a href="/?format=html" class="btn btn-link">Public Status</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <h1 id="main-content" tabindex="-1" class="visually-hidden">Marquee Metadata Relay Admin Dashboard</h1>
+
+    <div id="auth-banner" class="banner banner-warn" hidden>
+      <div>
+        <strong>Authentication required.</strong> This relay has <code>METRICS_TOKEN</code> configured.
+      </div>
+      <button type="button" id="auth-banner-btn" class="btn btn-primary">Enter Token</button>
+    </div>
+
+    <div id="error-banner" class="banner banner-danger" hidden>
+      <span id="error-banner-text">Unable to reach /metrics.</span>
+      <button type="button" id="error-retry-btn" class="btn">Retry</button>
+    </div>
+
+    <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Dashboard sections">
+      <button type="button" role="tab" id="tab-overview" aria-selected="true" focusgroupstart>Overview</button>
+      <button type="button" role="tab" id="tab-providers" aria-selected="false" tabindex="-1">Providers &amp; Quotas</button>
+      <button type="button" role="tab" id="tab-cache" aria-selected="false" tabindex="-1">Cache &amp; Traffic</button>
+      <button type="button" role="tab" id="tab-oauth" aria-selected="false" tabindex="-1">OAuth Broker</button>
+      <button type="button" role="tab" id="tab-inspector" aria-selected="false" tabindex="-1">Endpoint Inspector</button>
+    </div>
+
+    <div class="panels-stack">
+      <!-- PANEL 1: OVERVIEW -->
+      <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview">
+        <div class="panel-inner">
+          <section class="kpi-grid" aria-label="Key performance indicators">
+            <article class="card kpi-card">
+              <h2 class="kpi-label">Cache Hit Ratio</h2>
+              <p class="kpi-value tabular" id="kpi-hit-ratio">—</p>
+              <p class="kpi-sub tabular" id="kpi-hit-sub">L1 — · L2 — · Stale —</p>
+            </article>
+            <article class="card kpi-card">
+              <h2 class="kpi-label">Total Traffic</h2>
+              <p class="kpi-value tabular" id="kpi-total-rps">—</p>
+              <p class="kpi-sub tabular" id="kpi-total-sub">— lifetime requests</p>
+            </article>
+            <article class="card kpi-card">
+              <h2 class="kpi-label">Upstream Miss Rate</h2>
+              <p class="kpi-value tabular" id="kpi-upstream-rps">—</p>
+              <p class="kpi-sub tabular" id="kpi-upstream-sub">— fetched · — coalesced</p>
+            </article>
+            <article class="card kpi-card">
+              <h2 class="kpi-label">304 Not Modified</h2>
+              <p class="kpi-value tabular" id="kpi-304-pct">—</p>
+              <p class="kpi-sub tabular" id="kpi-304-sub">— conditional revalidations</p>
+            </article>
+            <article class="card kpi-card">
+              <h2 class="kpi-label">Response Latency</h2>
+              <p class="kpi-value tabular" id="kpi-latency-hit">—</p>
+              <p class="kpi-sub tabular" id="kpi-latency-sub">Miss p95 — · TMDB up —</p>
+            </article>
+            <article class="card kpi-card">
+              <h2 class="kpi-label">Process Memory &amp; FDs</h2>
+              <p class="kpi-value tabular" id="kpi-rss">—</p>
+              <p class="kpi-sub tabular" id="kpi-fds">— open file descriptors</p>
+            </article>
+          </section>
+
+          <section class="charts-grid" aria-label="Live time-series charts">
+            <figure class="card chart-card">
+              <div class="chart-header">
+                <h2 class="card-title">Total &amp; Upstream RPS</h2>
+                <div class="legend">
+                  <span class="legend-item"><span class="swatch swatch-primary" aria-hidden="true"></span>Inbound</span>
+                  <span class="legend-item"><span class="swatch swatch-accent" aria-hidden="true"></span>Upstream</span>
+                </div>
+              </div>
+              <svg id="chart-rps" class="spark-svg" viewBox="0 0 420 150" role="img" aria-label="Total and upstream requests per second over time"></svg>
+              <figcaption class="chart-caption tabular" id="chart-rps-caption">Waiting for samples…</figcaption>
+            </figure>
+
+            <figure class="card chart-card">
+              <div class="chart-header">
+                <h2 class="card-title">Cache Hit Ratio (%)</h2>
+                <div class="legend">
+                  <span class="legend-item"><span class="swatch swatch-ok" aria-hidden="true"></span>Hit Ratio</span>
+                </div>
+              </div>
+              <svg id="chart-hit-ratio" class="spark-svg" viewBox="0 0 420 150" role="img" aria-label="Cache hit ratio percentage over time"></svg>
+              <figcaption class="chart-caption tabular" id="chart-hit-ratio-caption">Waiting for samples…</figcaption>
+            </figure>
+
+            <figure class="card chart-card">
+              <div class="chart-header">
+                <h2 class="card-title">Bandwidth: Egress vs Upstream (KB/s)</h2>
+                <div class="legend">
+                  <span class="legend-item"><span class="swatch swatch-primary" aria-hidden="true"></span>Egress</span>
+                  <span class="legend-item"><span class="swatch swatch-warn" aria-hidden="true"></span>Upstream</span>
+                </div>
+              </div>
+              <svg id="chart-bandwidth" class="spark-svg" viewBox="0 0 420 150" role="img" aria-label="Egress and upstream bandwidth in kilobytes per second over time"></svg>
+              <figcaption class="chart-caption tabular" id="chart-bandwidth-caption">Waiting for samples…</figcaption>
+            </figure>
+
+            <figure class="card chart-card">
+              <div class="chart-header">
+                <h2 class="card-title">Process Memory RSS (MiB)</h2>
+                <div class="legend">
+                  <span class="legend-item"><span class="swatch swatch-info" aria-hidden="true"></span>RSS</span>
+                </div>
+              </div>
+              <svg id="chart-rss" class="spark-svg" viewBox="0 0 420 150" role="img" aria-label="Process resident memory in mebibytes over time"></svg>
+              <figcaption class="chart-caption tabular" id="chart-rss-caption">Waiting for samples…</figcaption>
+            </figure>
+          </section>
+
+          <section class="two-col" aria-label="Health summary">
+            <article class="card">
+              <h2 class="card-title">Provider Health Glance</h2>
+              <div class="glance-list" id="glance-providers"></div>
+            </article>
+            <article class="card">
+              <h2 class="card-title">Cache Tier Glance</h2>
+              <div class="meter-stack" id="glance-cache"></div>
+            </article>
+          </section>
+        </div>
+      </div>
+
+      <!-- PANEL 2: PROVIDERS & QUOTAS -->
+      <div role="tabpanel" id="panel-providers" aria-labelledby="tab-providers" hidden="until-found">
+        <div class="panel-inner">
+          <div class="two-col">
+            <article class="card provider-detail" id="provider-card-tmdb"></article>
+            <article class="card provider-detail" id="provider-card-tvdb"></article>
+          </div>
+
+          <section class="two-col" aria-label="Runtime concurrency, TVDB auth, and invalidators">
+            <article class="card" id="runtime-concurrency-card"></article>
+            <article class="card" id="tvdb-auth-card"></article>
+          </section>
+
+          <article class="card" id="invalidators-card"></article>
+        </div>
+      </div>
+
+      <!-- PANEL 3: CACHE & TRAFFIC -->
+      <div role="tabpanel" id="panel-cache" aria-labelledby="tab-cache" hidden="until-found">
+        <div class="panel-inner">
+          <div class="two-col">
+            <article class="card" id="cache-l1-card"></article>
+            <article class="card" id="cache-l2-card"></article>
+          </div>
+
+          <div class="two-col">
+            <article class="card" id="http-status-card"></article>
+            <article class="card" id="abuse-defenses-card"></article>
+          </div>
+
+          <article class="card">
+            <div class="card-header-row">
+              <h2 class="card-title" id="routes-table-heading">Per-Route Cache Performance</h2>
+              <div class="filter-group">
+                <label for="route-filter">Filter routes</label>
+                <input id="route-filter" type="search" placeholder="tmdb, search, movie…">
+              </div>
+            </div>
+            <div tabindex="0" role="region" aria-labelledby="routes-table-caption" class="table-wrapper">
+              <table id="routes-table" class="data-table">
+                <caption id="routes-table-caption" class="visually-hidden">Per-route cache hit, stale, miss, and hit ratio statistics</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" data-type="text">
+                      <button type="button" commandfor="routes-table" command="--sort" aria-description="Sortable">
+                        Provider <span class="sort-indicator" aria-hidden="true"></span>
+                      </button>
+                    </th>
+                    <th scope="col" data-type="text">
+                      <button type="button" commandfor="routes-table" command="--sort" aria-description="Sortable">
+                        Route Family <span class="sort-indicator" aria-hidden="true"></span>
+                      </button>
+                    </th>
+                    <th scope="col" data-type="number" class="num" aria-sort="descending">
+                      <button type="button" commandfor="routes-table" command="--sort" aria-description="Sortable">
+                        Total <span class="sort-indicator" aria-hidden="true"></span>
+                      </button>
+                    </th>
+                    <th scope="col" data-type="number" class="num">
+                      <button type="button" commandfor="routes-table" command="--sort" aria-description="Sortable">
+                        Hits <span class="sort-indicator" aria-hidden="true"></span>
+                      </button>
+                    </th>
+                    <th scope="col" data-type="number" class="num">
+                      <button type="button" commandfor="routes-table" command="--sort" aria-description="Sortable">
+                        Stale <span class="sort-indicator" aria-hidden="true"></span>
+                      </button>
+                    </th>
+                    <th scope="col" data-type="number" class="num">
+                      <button type="button" commandfor="routes-table" command="--sort" aria-description="Sortable">
+                        Misses <span class="sort-indicator" aria-hidden="true"></span>
+                      </button>
+                    </th>
+                    <th scope="col" data-type="number" class="num">
+                      <button type="button" commandfor="routes-table" command="--sort" aria-description="Sortable">
+                        Hit Ratio <span class="sort-indicator" aria-hidden="true"></span>
+                      </button>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody id="routes-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </div>
+
+      <!-- PANEL 4: OAUTH BROKER -->
+      <div role="tabpanel" id="panel-oauth" aria-labelledby="tab-oauth" hidden="until-found">
+        <div class="panel-inner">
+          <section class="card">
+            <h2 class="card-title">Configured OAuth Providers</h2>
+            <div class="oauth-grid" id="oauth-providers-grid"></div>
+          </section>
+
+          <section class="two-col" aria-label="OAuth runtime and status breakdown">
+            <article class="card" id="oauth-runtime-card"></article>
+            <article class="card" id="oauth-status-card"></article>
+          </section>
+        </div>
+      </div>
+
+      <!-- PANEL 5: ENDPOINT INSPECTOR -->
+      <div role="tabpanel" id="panel-inspector" aria-labelledby="tab-inspector" hidden="until-found">
+        <div class="panel-inner">
+          <article class="card">
+            <h2 class="card-title">Relay Diagnostics Quick Checks</h2>
+            <p class="card-desc">Run read-only same-origin checks against the relay's status, health, metrics, and OAuth discovery endpoints.</p>
+            <div class="btn-row">
+              <button type="button" class="btn quick-check-btn" data-url="/healthz">GET /healthz</button>
+              <button type="button" class="btn quick-check-btn" data-url="/?format=json">GET /?format=json</button>
+              <button type="button" class="btn quick-check-btn" data-url="/metrics" data-auth="true">GET /metrics (JSON)</button>
+              <button type="button" class="btn quick-check-btn" data-url="/metrics?format=prometheus" data-auth="true">GET /metrics?format=prometheus</button>
+              <button type="button" class="btn quick-check-btn" data-url="/oauth/providers">GET /oauth/providers</button>
+            </div>
+            <div class="inspector-meta" id="quick-check-meta" hidden></div>
+            <div class="code-box-wrap" id="quick-check-wrap" hidden>
+              <div class="code-box-header">
+                <span class="code-box-title" id="quick-check-title">Response</span>
+                <button type="button" class="btn btn-sm" id="copy-quick-btn">Copy</button>
+              </div>
+              <pre class="code-box"><code id="quick-check-output"></code></pre>
+            </div>
+          </article>
+
+          <article class="card">
+            <h2 class="card-title">Allowlist &amp; Cache Probe</h2>
+            <form id="probe-form" class="probe-form">
+              <div class="field-group">
+                <label for="probe-path">Metadata path &amp; query</label>
+                <span id="probe-path-hint" class="field-hint">Enter a <code>/3/...</code> (TMDB) or <code>/v4/...</code> (TVDB) path to inspect canonicalization and cache state.</span>
+                <div class="input-row">
+                  <input id="probe-path" type="text" aria-describedby="probe-path-hint" value="/3/movie/550?language=en-us&amp;api_key=stripped" required>
+                  <button type="submit" id="probe-submit-btn" class="btn btn-primary">Run Probe</button>
+                </div>
+              </div>
+
+              <div class="chip-row" aria-label="Example probe paths">
+                <button type="button" class="chip-btn" data-probe-path="/3/movie/550?language=en-us&amp;append_to_response=release_dates,credits">TMDB Movie</button>
+                <button type="button" class="chip-btn" data-probe-path="/3/discover/movie?language=en-US&amp;sort_by=popularity.desc&amp;with_companies=420">TMDB Discover</button>
+                <button type="button" class="chip-btn" data-probe-path="/3/search/movie?query=The%20Matrix&amp;primary_release_year=1999">TMDB Search</button>
+                <button type="button" class="chip-btn" data-probe-path="/v4/series/81189/extended?meta=translations">TVDB Series</button>
+                <button type="button" class="chip-btn chip-danger" data-probe-path="/3/account">Disallowed Route</button>
+              </div>
+
+              <label class="checkbox-label" for="probe-live">
+                <input type="checkbox" id="probe-live">
+                <span>Allow live upstream fetch on cache miss (consumes upstream quota if uncached)</span>
+              </label>
+            </form>
+
+            <div id="probe-result" class="probe-result" hidden>
+              <div class="probe-verdict-row">
+                <span id="probe-verdict" class="pill">—</span>
+                <span id="probe-elapsed" class="muted tabular"></span>
+              </div>
+              <dl id="probe-dl" class="detail-dl"></dl>
+              <div class="code-box-wrap" id="probe-code-wrap" hidden>
+                <div class="code-box-header">
+                  <span class="code-box-title">Payload Preview</span>
+                  <button type="button" class="btn btn-sm" id="copy-probe-btn">Copy</button>
+                </div>
+                <pre class="code-box"><code id="probe-output"></code></pre>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <p>This product uses the TMDB API but is not endorsed or certified by TMDB. TV series metadata and artwork provided by <a href="https://thetvdb.com/" rel="noopener noreferrer">TheTVDB</a>.</p>
+      <p class="footer-meta">Prometheus endpoint: <code>/metrics?format=prometheus</code> · Local admin interface (keep blocked at Cloudflare edge)</p>
+    </div>
+  </footer>
+
+  <dialog id="auth-dialog" closedby="any" aria-labelledby="auth-dialog-title">
+    <h1 id="auth-dialog-title">Metrics Authentication</h1>
+    <form id="auth-form" class="dialog-form">
+      <div class="field-group">
+        <label for="metrics-token-input">METRICS_TOKEN</label>
+        <p id="metrics-token-hint" class="field-hint">Stored only in sessionStorage for this browser tab and sent as an Authorization Bearer header.</p>
+        <input id="metrics-token-input" type="password" autocomplete="current-password" aria-describedby="metrics-token-hint" autofocus required>
+      </div>
+      <p id="auth-error" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="auth-signout-btn" class="btn btn-danger-ghost" hidden>Sign Out</button>
+        <button type="button" id="auth-cancel-btn" class="btn">Cancel</button>
+        <button type="submit" id="auth-submit-btn" class="btn btn-primary">Connect</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="sr-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="sr-alert" class="visually-hidden" role="alert" aria-live="assertive" aria-atomic="true"></div>
+</body>
+</html>

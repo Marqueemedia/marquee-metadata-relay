@@ -15,6 +15,7 @@ type KeyedIpLimiter = RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultCloc
 
 const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
 const DEFAULT_CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(20);
+const HALF_OPEN_PROBE_WINDOW_MS: i64 = 5_000;
 const SWR_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Lock-free per-provider circuit breaker & shared upstream `429` cooldown tracker.
@@ -24,6 +25,7 @@ pub struct ProviderCircuit {
     open_duration_ms: i64,
     consecutive_failures: AtomicU32,
     open_until_ms: AtomicI64,
+    half_open_probe_until_ms: AtomicI64,
     cooldown_until_ms: AtomicI64,
 }
 
@@ -35,6 +37,7 @@ impl ProviderCircuit {
             open_duration_ms: open_duration.as_millis().min(i64::MAX as u128) as i64,
             consecutive_failures: AtomicU32::new(0),
             open_until_ms: AtomicI64::new(0),
+            half_open_probe_until_ms: AtomicI64::new(0),
             cooldown_until_ms: AtomicI64::new(0),
         }
     }
@@ -44,16 +47,35 @@ impl ProviderCircuit {
     }
 
     /// Returns `Ok(())` if upstream calls are allowed, or `Err(retry_after_secs)` if
-    /// the provider circuit is currently open or in shared `429` cooldown.
+    /// the provider circuit is currently open, in shared `429` cooldown, or another
+    /// single half-open probe is already in flight.
     pub fn check_allowed(&self) -> Result<(), u64> {
         let now = self.now_ms();
-        let blocked_until = self
-            .open_until_ms
-            .load(Ordering::Relaxed)
-            .max(self.cooldown_until_ms.load(Ordering::Relaxed));
+        let open_until = self.open_until_ms.load(Ordering::Acquire);
+        let cooldown_until = self.cooldown_until_ms.load(Ordering::Relaxed);
+        let blocked_until = open_until.max(cooldown_until);
         if now < blocked_until {
             let rem_ms = (blocked_until - now) as u64;
             return Err(rem_ms.div_ceil(1000).clamp(1, 30));
+        }
+        if open_until > 0 {
+            let probe_until = self.half_open_probe_until_ms.load(Ordering::Acquire);
+            if now < probe_until {
+                let rem_ms = (probe_until - now) as u64;
+                return Err(rem_ms.div_ceil(1000).clamp(1, 5));
+            }
+            if self
+                .half_open_probe_until_ms
+                .compare_exchange(
+                    probe_until,
+                    now.saturating_add(HALF_OPEN_PROBE_WINDOW_MS),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return Err(1);
+            }
         }
         Ok(())
     }
@@ -70,7 +92,8 @@ impl ProviderCircuit {
 
     pub fn record_success(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
-        self.open_until_ms.store(0, Ordering::Relaxed);
+        self.open_until_ms.store(0, Ordering::Release);
+        self.half_open_probe_until_ms.store(0, Ordering::Release);
     }
 
     /// Records a 5xx/network/timeout failure; opens the circuit once `failure_threshold`
@@ -79,7 +102,8 @@ impl ProviderCircuit {
         let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if count >= self.failure_threshold {
             let until = self.now_ms().saturating_add(self.open_duration_ms);
-            self.open_until_ms.fetch_max(until, Ordering::Relaxed);
+            self.open_until_ms.fetch_max(until, Ordering::AcqRel);
+            self.half_open_probe_until_ms.store(0, Ordering::Release);
             // Keep count at threshold - 1 so a single failed half-open probe immediately re-opens,
             // while any single success resets it to 0.
             self.consecutive_failures
@@ -427,7 +451,8 @@ pub fn extract_client_ip(
         && let Some(xff_ip) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
+            // Use the rightmost proxy-appended IP so clients cannot spoof the leftmost entry.
+            .and_then(|s| s.rsplit(',').next())
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
     {
         return normalize_client_ip(xff_ip);
@@ -470,7 +495,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(
             "x-forwarded-for",
-            HeaderValue::from_static("198.51.100.10, 10.0.0.1"),
+            HeaderValue::from_static("198.51.100.10, 203.0.113.5"),
         );
 
         let peer: SocketAddr = "127.0.0.1:4321".parse().unwrap();
@@ -480,7 +505,7 @@ mod tests {
         );
         assert_eq!(
             extract_client_ip(&h, Some(peer), true, true),
-            "198.51.100.10".parse::<IpAddr>().unwrap()
+            "203.0.113.5".parse::<IpAddr>().unwrap()
         );
 
         h.insert(
@@ -552,6 +577,25 @@ mod tests {
         cb.record_rate_limit(Duration::from_millis(80));
         assert!(cb.is_in_cooldown());
         assert!(cb.check_allowed().is_err());
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_half_open_admits_single_probe() {
+        let cb = ProviderCircuit::new(2, Duration::from_millis(50));
+        assert!(!cb.record_failure());
+        assert!(cb.record_failure());
+        assert!(cb.is_open());
+
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        // First caller after open duration wins the single half-open probe slot.
+        assert!(cb.check_allowed().is_ok());
+        // Concurrent second caller is rejected while probe is in flight.
+        assert!(cb.check_allowed().is_err());
+
+        // Success clears the probe slot and restores normal traffic.
+        cb.record_success();
+        assert!(cb.check_allowed().is_ok());
+        assert!(cb.check_allowed().is_ok());
     }
 
     #[test]

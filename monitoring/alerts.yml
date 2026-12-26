@@ -183,3 +183,21 @@ groups:
         annotations:
           summary: "SQLite L2 prune loop has not succeeded for >1h"
           description: "Check maintenance logs for SQLite prune errors."
+
+      - alert: MarqueeRelayOAuthUpstreamErrors
+        expr: rate(marquee_relay_oauth_upstream_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated OAuth broker upstream errors"
+          description: "OAuth upstream provider error rate has exceeded 0.1/s for 5 minutes."
+
+      - alert: MarqueeRelayOAuthSessionStoreHigh
+        expr: marquee_relay_oauth_active_sessions > 8000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OAuth in-memory session store above 80% capacity"
+          description: "More than 8,000 active OAuth sessions (max 10,000). Check for callback/start abuse."

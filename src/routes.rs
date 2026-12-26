@@ -31,6 +31,7 @@ use crate::limiter::{DailyQuota, Limiters, ProviderCircuit, extract_client_ip};
 use crate::metrics::{CacheOutcome, Metrics, ProviderMetrics, RuntimeGauges, SwrRefreshResult};
 use crate::oauth::{OAuthBroker, oauth_router};
 use crate::singleflight::{SharedSingleflight, Singleflight};
+use crate::tmdb_invalidator::{TmdbDailySeen, days_from_civil};
 use crate::tvdb_upstream::TvdbUpstreamClient;
 use crate::upstream::{UpstreamClient, classify_upstream_error};
 
@@ -104,6 +105,7 @@ pub struct AppState {
     pub tmdb_upstream: Option<UpstreamClient>,
     pub tvdb_upstream: Option<TvdbUpstreamClient>,
     pub oauth: OAuthBroker,
+    pub tmdb_daily_seen: Arc<TmdbDailySeen>,
     pub limiters: Limiters,
     pub singleflight: SharedSingleflight<Arc<CachedEntry>, FetchError>,
     pub metrics: Arc<Metrics>,
@@ -172,6 +174,7 @@ impl AppState {
             cfg.block_browser_hotlink,
             cfg.relay_auth_token.clone(),
         )?;
+        let tmdb_daily_seen = Arc::new(TmdbDailySeen::new());
         let singleflight = Arc::new(Singleflight::with_tracker(tasks.clone()));
         let capacity_limits = CapacityLimits {
             l1_max_bytes: cfg.l1_max_bytes.max(1024 * 1024),
@@ -188,6 +191,7 @@ impl AppState {
             tmdb_upstream,
             tvdb_upstream,
             oauth,
+            tmdb_daily_seen,
             limiters,
             singleflight,
             metrics,
@@ -241,15 +245,33 @@ pub fn build_router(state: AppState) -> Router {
 
     let oauth = state.oauth.clone();
     let metrics_state = state.clone();
-    Router::new()
+    // Apply CompressionLayer only to metadata/info routes so OAuth token responses are never
+    // gzip-compressed over TLS (avoids wasted CPU and BREACH compression side-channel surface).
+    let api_router = Router::new()
         .route("/", get(root_info))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_handler))
+        .route("/dashboard", get(crate::web::dashboard_index))
+        .route("/dashboard/", get(crate::web::dashboard_index))
+        .route("/dashboard/styles.css", get(crate::web::dashboard_css))
+        .route(
+            "/dashboard/theme-init.js",
+            get(crate::web::dashboard_theme_init_js),
+        )
+        .route("/dashboard/app.js", get(crate::web::dashboard_app_js))
+        .route(
+            "/dashboard/favicon.svg",
+            get(crate::web::dashboard_favicon_svg),
+        )
+        .route("/dashboard/api/probe", get(crate::web::dashboard_probe))
         .route("/3/{*path}", get(proxy_tmdb))
         .route("/v4/{*path}", get(proxy_tvdb))
-        .with_state(state)
-        .nest("/oauth", oauth_router(oauth))
         .layer(CompressionLayer::new())
+        .with_state(state);
+
+    api_router
+        .nest("/oauth", oauth_router(oauth))
+        .layer(ConcurrencyLimitLayer::new(max_concurrent))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             request_timeout,
@@ -258,7 +280,6 @@ pub fn build_router(state: AppState) -> Router {
             metrics_state,
             record_http_status_middleware,
         ))
-        .layer(ConcurrencyLimitLayer::new(max_concurrent))
         .layer(trace_layer)
 }
 
@@ -301,7 +322,14 @@ async fn record_http_status_middleware(
     resp
 }
 
-async fn root_info(State(state): State<AppState>) -> impl IntoResponse {
+async fn root_info(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response<Body> {
+    if crate::web::wants_html(&headers, raw_query.as_deref()) {
+        return crate::web::render_status_page(&state, &headers).await;
+    }
     (
         [
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
@@ -309,6 +337,7 @@ async fn root_info(State(state): State<AppState>) -> impl IntoResponse {
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ),
+            (header::VARY, HeaderValue::from_static("Accept")),
         ],
         Json(json!({
             "service": "marquee-metadata-relay",
@@ -324,6 +353,7 @@ async fn root_info(State(state): State<AppState>) -> impl IntoResponse {
             ]
         })),
     )
+        .into_response()
 }
 
 async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
@@ -1100,7 +1130,67 @@ fn json_error(status: StatusCode, message: &str) -> Response<Body> {
         .into_response()
 }
 
-fn rate_limited_response(retry_after_secs: u64) -> Response<Body> {
+pub(crate) async fn probe_live_request(
+    state: &AppState,
+    is_tvdb: bool,
+    canonical: &CanonicalRequest,
+) -> Result<(Arc<CachedEntry>, &'static str), (StatusCode, String)> {
+    let provider = if is_tvdb {
+        ProviderKind::Tvdb
+    } else {
+        ProviderKind::Tmdb
+    };
+    let now = unix_now();
+    if let Some(hit) = state
+        .cache
+        .get(&canonical.cache_key, now, canonical.policy.persist_l2)
+        .await
+    {
+        let label = match (hit.tier, hit.is_stale) {
+            (CacheTier::L1, false) => "HIT-L1",
+            (CacheTier::L2, false) => "HIT-L2",
+            (_, true) => "STALE",
+        };
+        return Ok((hit.entry, label));
+    }
+
+    let state_for_work = state.clone();
+    let canonical_for_work = canonical.clone();
+    let (result, coalesced) = state
+        .singleflight
+        .work(&canonical.cache_key, move || async move {
+            fetch_and_store(&state_for_work, provider, &canonical_for_work, false).await
+        })
+        .await;
+
+    match result {
+        Ok(entry) => Ok((entry, if coalesced { "COALESCED" } else { "MISS" })),
+        Err(fetch_err) => {
+            if canonical.policy.persist_l2
+                && let Some(fallback) = state.cache.get_stale_fallback(&canonical.cache_key).await
+            {
+                return Ok((fallback, "STALE-IF-ERROR"));
+            }
+            match fetch_err {
+                FetchError::Overloaded => Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Upstream queue busy; retry shortly".to_string(),
+                )),
+                FetchError::CircuitOpen(s) => Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Provider circuit tripped (retry after {s}s)"),
+                )),
+                FetchError::QuotaExceeded(s) => Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Daily upstream quota exceeded (retry after {s}s)"),
+                )),
+                FetchError::Upstream(err) => Err((StatusCode::BAD_GATEWAY, err)),
+            }
+        }
+    }
+}
+
+pub(crate) fn rate_limited_response(retry_after_secs: u64) -> Response<Body> {
     let mut resp = json_error(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
         resp.headers_mut().insert(header::RETRY_AFTER, v);
@@ -1284,18 +1374,6 @@ fn parse_iso_date_unix(s: &str) -> Option<i64> {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400)
-}
-
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let d = u64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
 }
 
 #[cfg(test)]

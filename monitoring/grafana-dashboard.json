@@ -1102,6 +1102,118 @@
       ],
       "title": "Process FDs, Pending L2 Touches & TVDB JWT Days Left",
       "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 61
+      },
+      "id": 54,
+      "panels": [],
+      "title": "OAuth Broker",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 62
+      },
+      "id": 55,
+      "targets": [
+        {
+          "expr": "rate(marquee_relay_oauth_http_responses_total[5m])",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "title": "OAuth Request Rate & HTTP Statuses",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 62
+      },
+      "id": 56,
+      "targets": [
+        {
+          "expr": "rate(marquee_relay_oauth_upstream_errors_total[5m])",
+          "legendFormat": "upstream errors/s",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(marquee_relay_oauth_rate_limited_total[5m])",
+          "legendFormat": "rate limited (429)/s",
+          "refId": "B"
+        }
+      ],
+      "title": "OAuth Upstream Errors & Rate Limits",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 62
+      },
+      "id": 57,
+      "targets": [
+        {
+          "expr": "marquee_relay_oauth_active_sessions",
+          "legendFormat": "active sessions",
+          "refId": "A"
+        },
+        {
+          "expr": "marquee_relay_oauth_inflight_requests",
+          "legendFormat": "in-flight upstream",
+          "refId": "B"
+        },
+        {
+          "expr": "marquee_relay_oauth_inflight_limit",
+          "legendFormat": "in-flight limit",
+          "refId": "C"
+        }
+      ],
+      "title": "OAuth Active Sessions & In-Flight Upstream Calls",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",

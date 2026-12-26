@@ -164,6 +164,11 @@ async fn sync_tvdb_updates_for_type_inner(
                 && ts <= now
             {
                 max_seen_ts = Some(max_seen_ts.map_or(ts, |prev| prev.max(ts)));
+                // Flooring `bucketed_since` to 15-minute UTC boundaries can return older items
+                // already processed in the previous tick; skip anything at or before our watermark.
+                if persisted.is_some() && ts <= since {
+                    continue;
+                }
             }
             let target_series_id = if entity_type == "series" {
                 item.record_id

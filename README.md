@@ -58,6 +58,12 @@ Caching, rate-limited **TMDB v3 (`/3/*`)** and **TheTVDB v4 (`/v4/*`)** metadata
    #   Cache-Control: public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800, stale-if-error=604800
    ```
 
+## Web UI (Status Page & Admin Dashboard)
+
+- **Public Status Page (`GET /`):** Content-negotiated — returns a self-contained, zero-JavaScript HTML status page (inline CSS, automatic light/dark mode, live SQLite/TMDB/TVDB/OAuth capability badges) when a browser sends `Accept: text/html` (or `?format=html`), while continuing to return the exact existing JSON payload for `curl`, API clients, and `?format=json`.
+- **Local Admin & Metrics Dashboard (`GET /dashboard`):** Embedded vanilla HTML/CSS/JS dashboard (zero Node/npm build step, zero external CDN dependencies, strict CSP with `require-trusted-types-for 'script'`, light/dark mode toggle). Displays live KPIs, SVG time-series charts, TMDB/TVDB circuit & daily quota meters, L1/L2 cache health, sortable per-route breakdown, OAuth broker status, and an interactive endpoint/allowlist inspector. Protected by `METRICS_TOKEN` (`sessionStorage` + `Authorization: Bearer`) and kept **local-only** (blocked publicly by Cloudflare WAF Rule 1).
+- **Allowlist & Cache Probe (`GET /dashboard/api/probe?path=...&live=false`):** Dry-run canonicalization & read-only cache peek by default (optional `live=true` fetches through the normal singleflight/circuit/quota pipeline). Protected by `Sec-Fetch-Site` anti-CSRF checks, per-IP rate limiting, and `METRICS_TOKEN`.
+
 ## Grafana & Prometheus Monitoring
 
 Ready-to-import monitoring assets are included under [`monitoring/`](monitoring/):

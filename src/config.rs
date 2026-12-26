@@ -72,9 +72,10 @@ impl OAuthConfig {
     pub fn from_env(tmdb_api_token: Option<&SecretString>) -> Result<Self> {
         use secrecy::ExposeSecret;
 
-        let public_base_url = env_or("OAUTH_BASE_URL", DEFAULT_OAUTH_BASE_URL)
-            .trim_end_matches('/')
-            .to_string();
+        let public_base_url = validate_http_url(
+            "OAUTH_BASE_URL",
+            &env_or("OAUTH_BASE_URL", DEFAULT_OAUTH_BASE_URL),
+        )?;
 
         // Reuse TMDB_API_TOKEN as TMDB v4 Read Access Token if TMDB_V4_READ_TOKEN is unset and
         // TMDB_API_TOKEN looks like a JWT v4 bearer token.
@@ -179,7 +180,7 @@ pub struct Config {
     pub upstream_timeout: Duration,
     /// Whether to trust `CF-Connecting-IP` (behind Cloudflare Tunnel / CDN).
     pub trust_cf_header: bool,
-    /// Whether to trust `X-Forwarded-For` leftmost IP (for non-Cloudflare reverse proxies like Caddy/Nginx).
+    /// Whether to trust `X-Forwarded-For` rightmost proxy-appended IP (for non-Cloudflare reverse proxies like Caddy/Nginx).
     pub trust_xff_header: bool,
     /// Optional shared bearer token to restrict `/3/*` and `/v4/*` to private self-hosted clients.
     pub relay_auth_token: Option<SecretString>,
@@ -203,14 +204,16 @@ impl Config {
             .parse()
             .context("Invalid BIND_ADDR")?;
 
-        let upstream_base_url = env_or("TMDB_UPSTREAM_URL", DEFAULT_TMDB_UPSTREAM_URL)
-            .trim_end_matches('/')
-            .to_string();
+        let upstream_base_url = validate_http_url(
+            "TMDB_UPSTREAM_URL",
+            &env_or("TMDB_UPSTREAM_URL", DEFAULT_TMDB_UPSTREAM_URL),
+        )?;
         let tmdb_api_token = opt_secret_env("TMDB_API_TOKEN");
 
-        let tvdb_upstream_base_url = env_or("TVDB_UPSTREAM_URL", DEFAULT_TVDB_UPSTREAM_URL)
-            .trim_end_matches('/')
-            .to_string();
+        let tvdb_upstream_base_url = validate_http_url(
+            "TVDB_UPSTREAM_URL",
+            &env_or("TVDB_UPSTREAM_URL", DEFAULT_TVDB_UPSTREAM_URL),
+        )?;
         let tvdb_api_key = opt_secret_env("TVDB_API_KEY");
         let tvdb_pin = opt_secret_env("TVDB_PIN");
 
@@ -298,6 +301,16 @@ impl Config {
     }
 }
 
+fn validate_http_url(key: &str, raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| anyhow::anyhow!("Invalid {key}='{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        bail!("Invalid {key}='{trimmed}': must be an http:// or https:// URL with a host");
+    }
+    Ok(trimmed.to_string())
+}
+
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
         .ok()
@@ -363,5 +376,20 @@ mod tests {
         assert!(!parse_bool_str("K", "off").unwrap());
         assert!(parse_bool_str("K", "flase").is_err());
         assert!(parse_bool_str("K", "treu").is_err());
+    }
+
+    #[test]
+    fn validate_http_url_checks_scheme_and_host() {
+        assert_eq!(
+            validate_http_url("OAUTH_BASE_URL", "https://metadata.getmarquee.org/").unwrap(),
+            "https://metadata.getmarquee.org"
+        );
+        assert_eq!(
+            validate_http_url("TMDB_UPSTREAM_URL", "http://127.0.0.1:8080/3/").unwrap(),
+            "http://127.0.0.1:8080/3"
+        );
+        assert!(validate_http_url("OAUTH_BASE_URL", "metadata.getmarquee.org").is_err());
+        assert!(validate_http_url("OAUTH_BASE_URL", "ftp://example.com").is_err());
+        assert!(validate_http_url("OAUTH_BASE_URL", "javascript:alert(1)").is_err());
     }
 }
