@@ -321,6 +321,45 @@ const ALLOWED_TVDB_SEASON_TYPES: &[&str] = &[
 const ALLOWED_TVDB_META_TOKENS: &[&str] = &["translations", "episodes"];
 const ALLOWED_TVDB_UPDATE_ACTIONS: &[&str] = &["create", "update", "delete"];
 const ALLOWED_TVDB_UPDATE_TYPES: &[&str] = &["series", "episodes", "seasons"];
+
+// Standard sorted ISO-639-1 two-letter language codes for binary_search validation.
+const ISO_639_1_CODES: &[&str] = &[
+    "aa", "ab", "ae", "af", "ak", "am", "an", "ar", "as", "av", "ay", "az", "ba", "be", "bg", "bh",
+    "bi", "bm", "bn", "bo", "br", "bs", "ca", "ce", "ch", "co", "cr", "cs", "cu", "cv", "cy", "da",
+    "de", "dv", "dz", "ee", "el", "en", "eo", "es", "et", "eu", "fa", "ff", "fi", "fj", "fo", "fr",
+    "fy", "ga", "gd", "gl", "gn", "gu", "gv", "ha", "he", "hi", "ho", "hr", "ht", "hu", "hy", "hz",
+    "ia", "id", "ie", "ig", "ii", "ik", "io", "is", "it", "iu", "ja", "jv", "ka", "kg", "ki", "kj",
+    "kk", "kl", "km", "kn", "ko", "kr", "ks", "ku", "kv", "kw", "ky", "la", "lb", "lg", "li", "ln",
+    "lo", "lt", "lu", "lv", "mg", "mh", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "na", "nb",
+    "nd", "ne", "ng", "nl", "nn", "no", "nr", "nv", "ny", "oc", "oj", "om", "or", "os", "pa", "pi",
+    "pl", "ps", "pt", "qu", "rm", "rn", "ro", "ru", "rw", "sa", "sc", "sd", "se", "sg", "si", "sk",
+    "sl", "sm", "sn", "so", "sq", "sr", "ss", "st", "su", "sv", "sw", "ta", "te", "tg", "th", "ti",
+    "tk", "tl", "tn", "to", "tr", "ts", "tt", "tw", "ty", "ug", "uk", "ur", "uz", "ve", "vi", "vo",
+    "wa", "wo", "xh", "yi", "yo", "za", "zh", "zu",
+];
+
+// Sorted 3-letter ISO-639-2 / BCP-47 language codes used by TMDB.
+const TMDB_ISO_639_3_CODES: &[&str] = &["ast", "cmn", "cnr", "fil", "haw", "pap", "sco", "yue"];
+
+// Sorted ISO-15924 script subtags allowed in BCP-47 language tags.
+const ALLOWED_BCP47_SCRIPTS: &[&str] = &[
+    "Arab", "Cyrl", "Deva", "Grek", "Hans", "Hant", "Hebr", "Kana", "Kore", "Latn", "Thai",
+];
+
+// Sorted ISO-639-2/B+T 3-letter codes used by TheTVDB v4.
+const TVDB_ISO_639_2_CODES: &[&str] = &[
+    "afr", "alb", "amh", "ara", "arm", "aze", "baq", "bel", "ben", "bos", "bul", "bur", "cat",
+    "ces", "chi", "cmn", "cym", "cze", "dan", "deu", "dut", "ell", "eng", "epo", "est", "eus",
+    "fas", "fil", "fin", "fra", "fre", "geo", "ger", "gla", "gle", "glg", "gre", "guj", "heb",
+    "hin", "hrv", "hun", "hye", "ice", "ind", "isl", "ita", "jpn", "kan", "kat", "kaz", "khm",
+    "kor", "lao", "lat", "lav", "lit", "mac", "mal", "mar", "may", "mkd", "mlt", "mon", "msa",
+    "mya", "nep", "nld", "nno", "nob", "nor", "pan", "per", "pol", "por", "ron", "rum", "rus",
+    "sin", "slk", "slo", "slv", "som", "spa", "sqi", "srp", "swa", "swe", "tam", "tel", "tgl",
+    "tha", "tur", "ukr", "und", "urd", "uzb", "vie", "wel", "xho", "yue", "zho", "zul",
+];
+
+// Sorted official TVDB 4-letter language tags.
+const TVDB_4_LETTER_LANGS: &[&str] = &["pobr", "ptbr", "zhcn", "zhtw"];
 /// Floor `/v4/updates?since=` timestamps to 15-minute buckets so all Marquee instances share cache entries.
 const TVDB_UPDATES_SINCE_BUCKET_SECS: i64 = 900;
 /// Maximum historical age accepted for `/v4/updates?since=` (90 days) to prevent `since=0` / cache-busting.
@@ -408,9 +447,9 @@ pub fn canonicalize_tmdb_request(
             RouteFamily::TvChart,
         ),
         ["tv", "episode_group", group_id] => {
-            validate_token_id(group_id, "episode group id")?;
+            let clean_id = validate_token_id(group_id, "episode group id")?;
             (
-                format!("/tv/episode_group/{group_id}"),
+                format!("/tv/episode_group/{clean_id}"),
                 &["language"],
                 &[],
                 CachePolicy::DETAIL_24H,
@@ -479,9 +518,9 @@ pub fn canonicalize_tmdb_request(
             )
         }
         ["find", external_id] => {
-            validate_token_id(external_id, "external id")?;
+            let clean_id = validate_token_id(external_id, "external id")?;
             (
-                format!("/find/{external_id}"),
+                format!("/find/{clean_id}"),
                 &["external_source", "language"],
                 &[],
                 CachePolicy::DETAIL_24H,
@@ -594,16 +633,34 @@ pub fn canonicalize_tmdb_request(
         }
     }
 
-    // Require `query` on `/search/*` and `external_source` on `/find/*`.
+    let mut upstream_path = upstream_path;
+    // Require `query` on `/search/*` and validate `/find/{external_id}` format against `external_source`.
     if upstream_path.starts_with("/search/") && !normalized.contains_key("query") {
         return Err(AllowlistError::BadRequest(
             "Missing required 'query' parameter".to_string(),
         ));
     }
-    if upstream_path.starts_with("/find/") && !normalized.contains_key("external_source") {
-        return Err(AllowlistError::BadRequest(
-            "Missing required 'external_source' parameter".to_string(),
-        ));
+    if let Some(ext_id) = upstream_path.strip_prefix("/find/") {
+        let Some(source) = normalized.get("external_source").map(String::as_str) else {
+            return Err(AllowlistError::BadRequest(
+                "Missing required 'external_source' parameter".to_string(),
+            ));
+        };
+        match source {
+            "imdb_id" => {
+                if !is_valid_imdb_id(ext_id) {
+                    return Err(AllowlistError::BadRequest(
+                        "Invalid IMDb external_id (expected tt followed by 6-10 digits)"
+                            .to_string(),
+                    ));
+                }
+            }
+            "tvdb_id" => {
+                let parsed_tvdb = parse_positive_i32(ext_id, "tvdb external id")?;
+                upstream_path = format!("/find/{parsed_tvdb}");
+            }
+            _ => {}
+        }
     }
 
     let query_pairs: Vec<(String, String)> = normalized.into_iter().collect();
@@ -716,9 +773,9 @@ pub fn canonicalize_tvdb_request_at(
             RouteFamily::TvdbSearch,
         ),
         ["search", "remoteid", remote_id] => {
-            validate_token_id(remote_id, "remote id")?;
+            let clean_id = validate_token_id(remote_id, "remote id")?;
             (
-                format!("/search/remoteid/{remote_id}"),
+                format!("/search/remoteid/{clean_id}"),
                 &[],
                 CachePolicy::DETAIL_24H,
                 RouteFamily::RemoteId,
@@ -780,12 +837,20 @@ pub fn canonicalize_tvdb_request_at(
             .or_insert_with(|| "series".to_string());
     }
 
+    let mut policy = policy;
     if is_episodes_route {
         // TVDB v4 OpenAPI marks `page` (0-indexed) as required; normalize missing `page` -> `0`
         // so omitted and explicit `page=0` share a single cache entry.
         normalized
             .entry("page".to_string())
             .or_insert_with(|| "0".to_string());
+        // Filtered episode queries (season/episodeNumber/airDate) are high-cardinality; keep L1-only.
+        if normalized.contains_key("season")
+            || normalized.contains_key("episodeNumber")
+            || normalized.contains_key("airDate")
+        {
+            policy.persist_l2 = false;
+        }
     }
 
     if upstream_path == "/updates" {
@@ -834,7 +899,13 @@ fn validate_tvdb_season_type(raw: &str) -> Result<String, AllowlistError> {
 
 fn validate_tvdb_lang(raw: &str) -> Result<String, AllowlistError> {
     let low = raw.trim().to_ascii_lowercase();
-    if !(2..=4).contains(&low.len()) || !low.chars().all(|c| c.is_ascii_alphabetic()) {
+    let valid = match low.len() {
+        2 => ISO_639_1_CODES.binary_search(&low.as_str()).is_ok(),
+        3 => TVDB_ISO_639_2_CODES.binary_search(&low.as_str()).is_ok(),
+        4 => TVDB_4_LETTER_LANGS.binary_search(&low.as_str()).is_ok(),
+        _ => false,
+    };
+    if !valid {
         return Err(AllowlistError::BadRequest(format!(
             "Invalid TVDB language code '{raw}'"
         )));
@@ -963,7 +1034,11 @@ fn normalize_tvdb_param(
                     "'offset' must be between 0 and 200".to_string(),
                 ));
             }
-            Ok(Some(offset.to_string()))
+            if offset == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(offset.to_string()))
+            }
         }
         "since" => {
             let ts: i64 = trimmed
@@ -1124,7 +1199,11 @@ fn normalize_param(
                     "'vote_count.gte' out of range".to_string(),
                 ));
             }
-            Ok(Some(v.to_string()))
+            if v == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(v.to_string()))
+            }
         }
         _ => Ok(None),
     }
@@ -1227,14 +1306,19 @@ fn normalize_bcp47_language(trimmed: &str) -> Result<String, AllowlistError> {
         ));
     }
 
-    // Subtag 0: primary language (2-3 ASCII letters, e.g. `en`, `zh`, `fil`).
-    let lang = parts[0];
-    if !(2..=3).contains(&lang.len()) || !lang.chars().all(|c| c.is_ascii_alphabetic()) {
+    // Subtag 0: primary language (real ISO-639-1 2-letter or TMDB-used 3-letter code).
+    let lang = parts[0].to_ascii_lowercase();
+    let valid_lang = match lang.len() {
+        2 => ISO_639_1_CODES.binary_search(&lang.as_str()).is_ok(),
+        3 => TMDB_ISO_639_3_CODES.binary_search(&lang.as_str()).is_ok(),
+        _ => false,
+    };
+    if !valid_lang {
         return Err(AllowlistError::BadRequest(
             "Invalid 'language' parameter".to_string(),
         ));
     }
-    let mut out = vec![lang.to_ascii_lowercase()];
+    let mut out = vec![lang];
 
     let mut has_script = false;
     let mut has_region = false;
@@ -1248,10 +1332,19 @@ fn normalize_bcp47_language(trimmed: &str) -> Result<String, AllowlistError> {
             let mut chars = part.chars();
             let first = chars.next().unwrap().to_ascii_uppercase();
             let rest: String = chars.map(|c| c.to_ascii_lowercase()).collect();
-            out.push(format!("{first}{rest}"));
+            let normalized_script = format!("{first}{rest}");
+            if ALLOWED_BCP47_SCRIPTS
+                .binary_search(&normalized_script.as_str())
+                .is_err()
+            {
+                return Err(AllowlistError::BadRequest(
+                    "Invalid 'language' parameter".to_string(),
+                ));
+            }
+            out.push(normalized_script);
         } else if !has_region
             && ((part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()))
-                || (part.len() == 3 && part.chars().all(|c| c.is_ascii_digit())))
+                || *part == "419")
         {
             has_region = true;
             out.push(part.to_ascii_uppercase());
@@ -1289,7 +1382,7 @@ fn parse_bounded_non_negative_i32(raw: &str, label: &str, max: i32) -> Result<i3
     Ok(v)
 }
 
-fn validate_token_id(raw: &str, label: &str) -> Result<(), AllowlistError> {
+fn validate_token_id(raw: &str, label: &str) -> Result<String, AllowlistError> {
     if raw.is_empty()
         || raw.len() > 64
         || !raw
@@ -1298,7 +1391,14 @@ fn validate_token_id(raw: &str, label: &str) -> Result<(), AllowlistError> {
     {
         return Err(AllowlistError::BadRequest(format!("Invalid {label}")));
     }
-    Ok(())
+    Ok(raw.to_ascii_lowercase())
+}
+
+fn is_valid_imdb_id(s: &str) -> bool {
+    let Some(digits) = s.strip_prefix("tt") else {
+        return false;
+    };
+    (6..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_iso_date(s: &str) -> bool {
@@ -1836,5 +1936,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(short_reset.cache_key, "tvdb:/series/81189/extended");
+    }
+
+    #[test]
+    fn enforces_sorted_lang_tables_find_formats_l1_episodes_and_zero_defaults() {
+        for table in [
+            ISO_639_1_CODES,
+            TMDB_ISO_639_3_CODES,
+            ALLOWED_BCP47_SCRIPTS,
+            TVDB_ISO_639_2_CODES,
+            TVDB_4_LETTER_LANGS,
+        ] {
+            assert!(
+                table.windows(2).all(|w| w[0] < w[1]),
+                "language/script table must stay strictly sorted: {table:?}"
+            );
+        }
+
+        // Synthetic cache-busting language tags are rejected.
+        assert!(matches!(
+            canonicalize_tmdb_request("movie/550", Some("language=xx-Aaaa-000")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tmdb_request("movie/550", Some("language=en-Zzzz-US")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tmdb_request("movie/550", Some("language=es-999")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        assert!(matches!(
+            canonicalize_tvdb_request_at("series/81189/episodes/default/zzzz", None, 1_700_000_000),
+            Err(AllowlistError::BadRequest(_))
+        ));
+
+        // /3/find validates external_id format against external_source and lowercases tokens.
+        let imdb =
+            canonicalize_tmdb_request("find/TT0137523", Some("external_source=imdb_id")).unwrap();
+        assert_eq!(imdb.upstream_path, "/find/tt0137523");
+        assert!(matches!(
+            canonicalize_tmdb_request("find/randomnonce", Some("external_source=imdb_id")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+        let tvdb_num =
+            canonicalize_tmdb_request("find/0081189", Some("external_source=tvdb_id")).unwrap();
+        assert_eq!(tvdb_num.upstream_path, "/find/81189");
+        assert!(matches!(
+            canonicalize_tmdb_request("find/notanumber", Some("external_source=tvdb_id")),
+            Err(AllowlistError::BadRequest(_))
+        ));
+
+        // Filtered TVDB episodes stay L1-only; unfiltered stays L2-persistent.
+        let eps_plain = canonicalize_tvdb_request_at(
+            "series/81189/episodes/default",
+            Some("page=0"),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert!(eps_plain.policy.persist_l2);
+        let eps_filtered = canonicalize_tvdb_request_at(
+            "series/81189/episodes/default",
+            Some("airDate=2008-01-20"),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert!(!eps_filtered.policy.persist_l2);
+
+        // Default offset=0 and vote_count.gte=0 are stripped from canonical cache keys.
+        let tvdb_search = canonicalize_tvdb_request_at(
+            "search",
+            Some("query=breaking+bad&offset=0"),
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            tvdb_search.cache_key,
+            "tvdb:/search?query=breaking+bad&type=series"
+        );
+        let disc = canonicalize_tmdb_request(
+            "discover/movie",
+            Some("sort_by=popularity.desc&vote_count.gte=0"),
+        )
+        .unwrap();
+        assert_eq!(disc.cache_key, "/discover/movie?sort_by=popularity.desc");
+
+        // Token IDs are lowercased to prevent case-split cache keys.
+        let eg = canonicalize_tmdb_request("tv/episode_group/5E9F1234", None).unwrap();
+        assert_eq!(eg.upstream_path, "/tv/episode_group/5e9f1234");
+        let rem =
+            canonicalize_tvdb_request_at("search/remoteid/TT0903747", None, 1_700_000_000).unwrap();
+        assert_eq!(rem.upstream_path, "/search/remoteid/tt0903747");
     }
 }

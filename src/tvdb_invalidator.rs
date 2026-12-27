@@ -9,7 +9,7 @@ use crate::allowlist::{CachePolicy, CanonicalRequest, RouteFamily};
 use crate::cache::unix_now;
 use crate::metrics::Metrics;
 use crate::routes::AppState;
-use crate::upstream::classify_upstream_error;
+use crate::upstream::{classify_upstream_error, should_trip_circuit};
 
 const META_TVDB_UPDATES_SINCE: &str = "tvdb_updates_since";
 const META_TVDB_EPISODE_UPDATES_SINCE: &str = "tvdb_episode_updates_since";
@@ -64,6 +64,25 @@ async fn sync_tvdb_updates_for_type(
     res
 }
 
+/// Runs both TVDB series and episode `/v4/updates` polls, recording `invalidator_runs_ok`
+/// only when both succeed so a failing `series` poll is never masked by a succeeding `episodes` poll.
+pub async fn sync_tvdb_all_updates_once(state: &AppState) -> Result<u64> {
+    let series_res =
+        sync_tvdb_updates_for_type_inner(state, "series", META_TVDB_UPDATES_SINCE).await;
+    let ep_res =
+        sync_tvdb_updates_for_type_inner(state, "episodes", META_TVDB_EPISODE_UPDATES_SINCE).await;
+    match (series_res, ep_res) {
+        (Ok(a), Ok(b)) => {
+            state.metrics.tvdb.record_invalidator_ok(unix_now());
+            Ok(a.saturating_add(b))
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            state.metrics.tvdb.record_invalidator_error();
+            Err(e)
+        }
+    }
+}
+
 async fn sync_tvdb_updates_for_type_inner(
     state: &AppState,
     entity_type: &str,
@@ -73,7 +92,7 @@ async fn sync_tvdb_updates_for_type_inner(
         return Ok(0);
     };
 
-    if state.limiters.tvdb_circuit().check_allowed().is_err() {
+    if state.limiters.tvdb_circuit().is_blocked() {
         debug!(
             entity_type,
             "Skipping TVDB updates sync: circuit/cooldown active"
@@ -96,6 +115,8 @@ async fn sync_tvdb_updates_for_type_inner(
 
     let mut series_ids = BTreeSet::new();
     let mut max_seen_ts: Option<i64> = None;
+    let mut prev_ts: Option<i64> = None;
+    let mut non_decreasing = true;
     let mut exhausted = false;
     let mut pages_fetched = 0u32;
 
@@ -104,6 +125,14 @@ async fn sync_tvdb_updates_for_type_inner(
             debug!(
                 entity_type,
                 page, "Pausing TVDB updates sync tick: upstream concurrency busy"
+            );
+            break;
+        };
+
+        let Ok(circuit_permit) = state.limiters.tvdb_circuit().try_enter() else {
+            debug!(
+                entity_type,
+                page, "Pausing TVDB updates sync tick: circuit/cooldown active"
             );
             break;
         };
@@ -133,15 +162,17 @@ async fn sync_tvdb_updates_for_type_inner(
         Metrics::inc(&state.metrics.tvdb.upstream_requests);
         let resp = match tvdb.fetch(&req).await {
             Ok(r) => {
-                state.limiters.tvdb_circuit().record_success();
+                circuit_permit.record_success();
                 r
             }
             Err(e) => {
-                state
-                    .metrics
-                    .tvdb
-                    .record_upstream_error(classify_upstream_error(&e));
-                state.limiters.tvdb_circuit().record_failure();
+                let kind = classify_upstream_error(&e);
+                state.metrics.tvdb.record_upstream_error(kind);
+                if should_trip_circuit(kind) {
+                    circuit_permit.record_failure();
+                } else {
+                    circuit_permit.record_neutral();
+                }
                 return Err(e);
             }
         };
@@ -163,6 +194,12 @@ async fn sync_tvdb_updates_for_type_inner(
             if let Some(ts) = item.timestamp
                 && ts <= now
             {
+                if let Some(prev) = prev_ts
+                    && ts < prev
+                {
+                    non_decreasing = false;
+                }
+                prev_ts = Some(ts);
                 max_seen_ts = Some(max_seen_ts.map_or(ts, |prev| prev.max(ts)));
                 // Flooring `bucketed_since` to 15-minute UTC boundaries can return older items
                 // already processed in the previous tick; skip anything at or before our watermark.
@@ -205,16 +242,21 @@ async fn sync_tvdb_updates_for_type_inner(
 
     let invalidated = state.cache.mark_prefixes_stale(&ranges).await?;
 
-    // Only advance watermark all the way to `now - 60` when every page was exhausted;
-    // if capped mid-stream, advance at most to the highest processed timestamp so later updates are never skipped.
+    // Only advance watermark all the way to `now - 60` when every page was exhausted.
+    // When capped mid-stream, only advance to `max_seen_ts - 1` if timestamps were strictly
+    // non-decreasing so items sharing the boundary second (or out-of-order feeds) are never skipped.
     let next_watermark = if exhausted {
         Some(
             max_seen_ts
                 .unwrap_or(now.saturating_sub(60))
                 .max(now.saturating_sub(60)),
         )
+    } else if non_decreasing {
+        max_seen_ts
+            .map(|ts| ts.saturating_sub(1))
+            .filter(|&ts| ts > since)
     } else {
-        max_seen_ts.filter(|&ts| ts > since)
+        None
     };
     if let Some(wm) = next_watermark {
         state.cache.set_meta(meta_key, &wm.to_string()).await?;

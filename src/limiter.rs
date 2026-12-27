@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
@@ -15,18 +15,90 @@ type KeyedIpLimiter = RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultCloc
 
 const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
 const DEFAULT_CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(20);
-const HALF_OPEN_PROBE_WINDOW_MS: i64 = 5_000;
 const SWR_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Lock-free per-provider circuit breaker & shared upstream `429` cooldown tracker.
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until_ms: i64,
+    half_open_probe_in_flight: bool,
+    cooldown_until_ms: i64,
+    generation: u64,
+}
+
+/// RAII handle representing an admitted call through [`ProviderCircuit`].
+///
+/// If dropped without calling `record_success`, `record_failure`, or `record_neutral`
+/// (e.g., quota exhausted, task cancelled, or panicked), any claimed half-open probe slot
+/// is released immediately so recovery is never stranded.
+pub struct CircuitPermit {
+    circuit: Arc<ProviderCircuit>,
+    is_probe: bool,
+    generation: u64,
+    settled: bool,
+}
+
+impl CircuitPermit {
+    pub fn record_success(mut self) {
+        self.settled = true;
+        self.circuit.record_success();
+    }
+
+    pub fn record_failure(mut self) -> bool {
+        self.settled = true;
+        let now = self.circuit.now_ms();
+        let mut st = self.circuit.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_probe {
+            st.open_until_ms = st
+                .open_until_ms
+                .max(now.saturating_add(self.circuit.open_duration_ms));
+            st.half_open_probe_in_flight = false;
+            st.consecutive_failures = self.circuit.failure_threshold.saturating_sub(1);
+            return true;
+        }
+        if st.generation != self.generation {
+            // Stale failure from an in-flight call started before a newer recovery succeeded.
+            return false;
+        }
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        if st.consecutive_failures >= self.circuit.failure_threshold {
+            st.open_until_ms = st
+                .open_until_ms
+                .max(now.saturating_add(self.circuit.open_duration_ms));
+            st.half_open_probe_in_flight = false;
+            // Keep count at threshold - 1 so a single failed half-open probe immediately re-opens,
+            // while any single success resets it to 0 and bumps generation.
+            st.consecutive_failures = self.circuit.failure_threshold.saturating_sub(1);
+            return true;
+        }
+        false
+    }
+
+    /// Releases any half-open probe slot without counting the outcome as a provider outage
+    /// (used for client-induced upstream `4xx`/`429` responses).
+    pub fn record_neutral(mut self) {
+        self.settled = true;
+        if self.is_probe {
+            let mut st = self.circuit.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.half_open_probe_in_flight = false;
+        }
+    }
+}
+
+impl Drop for CircuitPermit {
+    fn drop(&mut self) {
+        if !self.settled && self.is_probe {
+            let mut st = self.circuit.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.half_open_probe_in_flight = false;
+        }
+    }
+}
+
+/// Per-provider circuit breaker & shared upstream `429` cooldown tracker.
 pub struct ProviderCircuit {
     epoch: Instant,
     failure_threshold: u32,
     open_duration_ms: i64,
-    consecutive_failures: AtomicU32,
-    open_until_ms: AtomicI64,
-    half_open_probe_until_ms: AtomicI64,
-    cooldown_until_ms: AtomicI64,
+    state: Mutex<CircuitState>,
 }
 
 impl ProviderCircuit {
@@ -35,10 +107,13 @@ impl ProviderCircuit {
             epoch: Instant::now(),
             failure_threshold: failure_threshold.max(1),
             open_duration_ms: open_duration.as_millis().min(i64::MAX as u128) as i64,
-            consecutive_failures: AtomicU32::new(0),
-            open_until_ms: AtomicI64::new(0),
-            half_open_probe_until_ms: AtomicI64::new(0),
-            cooldown_until_ms: AtomicI64::new(0),
+            state: Mutex::new(CircuitState {
+                consecutive_failures: 0,
+                open_until_ms: 0,
+                half_open_probe_in_flight: false,
+                cooldown_until_ms: 0,
+                generation: 0,
+            }),
         }
     }
 
@@ -46,68 +121,107 @@ impl ProviderCircuit {
         self.epoch.elapsed().as_millis().min(i64::MAX as u128) as i64
     }
 
-    /// Returns `Ok(())` if upstream calls are allowed, or `Err(retry_after_secs)` if
-    /// the provider circuit is currently open, in shared `429` cooldown, or another
-    /// single half-open probe is already in flight.
-    pub fn check_allowed(&self) -> Result<(), u64> {
+    /// Non-mutating check: returns `Ok(())` if a caller would likely be admitted right now,
+    /// or `Err(retry_after_secs)` if open, in shared `429` cooldown, or a half-open probe
+    /// is currently in flight. Never consumes the half-open probe slot.
+    pub fn check_blocked(&self) -> Result<(), u64> {
         let now = self.now_ms();
-        let open_until = self.open_until_ms.load(Ordering::Acquire);
-        let cooldown_until = self.cooldown_until_ms.load(Ordering::Relaxed);
-        let blocked_until = open_until.max(cooldown_until);
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let blocked_until = st.open_until_ms.max(st.cooldown_until_ms);
         if now < blocked_until {
             let rem_ms = (blocked_until - now) as u64;
             return Err(rem_ms.div_ceil(1000).clamp(1, 30));
         }
-        if open_until > 0 {
-            let probe_until = self.half_open_probe_until_ms.load(Ordering::Acquire);
-            if now < probe_until {
-                let rem_ms = (probe_until - now) as u64;
-                return Err(rem_ms.div_ceil(1000).clamp(1, 5));
+        if st.open_until_ms > 0 && st.half_open_probe_in_flight {
+            return Err(1);
+        }
+        Ok(())
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.check_blocked().is_err()
+    }
+
+    /// Atomically checks whether upstream calls are allowed and, if half-open, claims the
+    /// single probe slot guarded by the returned [`CircuitPermit`].
+    pub fn try_enter(self: &Arc<Self>) -> Result<CircuitPermit, u64> {
+        let now = self.now_ms();
+        let (is_probe, generation) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let blocked_until = st.open_until_ms.max(st.cooldown_until_ms);
+            if now < blocked_until {
+                let rem_ms = (blocked_until - now) as u64;
+                return Err(rem_ms.div_ceil(1000).clamp(1, 30));
             }
-            if self
-                .half_open_probe_until_ms
-                .compare_exchange(
-                    probe_until,
-                    now.saturating_add(HALF_OPEN_PROBE_WINDOW_MS),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
+            if st.open_until_ms > 0 {
+                if st.half_open_probe_in_flight {
+                    return Err(1);
+                }
+                st.half_open_probe_in_flight = true;
+                (true, st.generation)
+            } else {
+                (false, st.generation)
+            }
+        };
+        Ok(CircuitPermit {
+            circuit: Arc::clone(self),
+            is_probe,
+            generation,
+            settled: false,
+        })
+    }
+
+    /// Returns `Ok(())` if upstream calls are allowed (and claims the single half-open probe
+    /// slot if half-open). Prefer [`Self::try_enter`] for RAII release on cancellation/error.
+    pub fn check_allowed(&self) -> Result<(), u64> {
+        let now = self.now_ms();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let blocked_until = st.open_until_ms.max(st.cooldown_until_ms);
+        if now < blocked_until {
+            let rem_ms = (blocked_until - now) as u64;
+            return Err(rem_ms.div_ceil(1000).clamp(1, 30));
+        }
+        if st.open_until_ms > 0 {
+            if st.half_open_probe_in_flight {
                 return Err(1);
             }
+            st.half_open_probe_in_flight = true;
         }
         Ok(())
     }
 
     pub fn is_open(&self) -> bool {
         let now = self.now_ms();
-        now < self.open_until_ms.load(Ordering::Relaxed)
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        now < st.open_until_ms
     }
 
     pub fn is_in_cooldown(&self) -> bool {
         let now = self.now_ms();
-        now < self.cooldown_until_ms.load(Ordering::Relaxed)
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        now < st.cooldown_until_ms
     }
 
     pub fn record_success(&self) {
-        self.consecutive_failures.store(0, Ordering::Relaxed);
-        self.open_until_ms.store(0, Ordering::Release);
-        self.half_open_probe_until_ms.store(0, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.consecutive_failures = 0;
+        st.open_until_ms = 0;
+        st.half_open_probe_in_flight = false;
+        st.generation = st.generation.wrapping_add(1);
     }
 
     /// Records a 5xx/network/timeout failure; opens the circuit once `failure_threshold`
     /// consecutive failures occur. Returns `true` if this failure tripped/re-tripped the circuit.
     pub fn record_failure(&self) -> bool {
-        let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if count >= self.failure_threshold {
-            let until = self.now_ms().saturating_add(self.open_duration_ms);
-            self.open_until_ms.fetch_max(until, Ordering::AcqRel);
-            self.half_open_probe_until_ms.store(0, Ordering::Release);
-            // Keep count at threshold - 1 so a single failed half-open probe immediately re-opens,
-            // while any single success resets it to 0.
-            self.consecutive_failures
-                .store(self.failure_threshold.saturating_sub(1), Ordering::Relaxed);
+        let now = self.now_ms();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        if st.consecutive_failures >= self.failure_threshold {
+            st.open_until_ms = st
+                .open_until_ms
+                .max(now.saturating_add(self.open_duration_ms));
+            st.half_open_probe_in_flight = false;
+            st.consecutive_failures = self.failure_threshold.saturating_sub(1);
             return true;
         }
         false
@@ -119,7 +233,8 @@ impl ProviderCircuit {
         let until = self
             .now_ms()
             .saturating_add(cooldown.as_millis().min(i64::MAX as u128) as i64);
-        self.cooldown_until_ms.fetch_max(until, Ordering::Relaxed);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.cooldown_until_ms = st.cooldown_until_ms.max(until);
     }
 }
 
@@ -339,6 +454,41 @@ impl Limiters {
             &self.tvdb_upstream,
         )
         .await
+    }
+
+    /// Paces an in-request TMDB retry or auxiliary call against the global limiter & daily quota.
+    pub async fn acquire_tmdb_retry(
+        &self,
+        now_unix: i64,
+        max_wait: Duration,
+    ) -> Result<(), &'static str> {
+        Self::acquire_retry(&self.tmdb_upstream, &self.tmdb_quota, now_unix, max_wait).await
+    }
+
+    /// Paces an in-request TVDB retry or `/login` call against the global limiter & daily quota.
+    pub async fn acquire_tvdb_retry(
+        &self,
+        now_unix: i64,
+        max_wait: Duration,
+    ) -> Result<(), &'static str> {
+        Self::acquire_retry(&self.tvdb_upstream, &self.tvdb_quota, now_unix, max_wait).await
+    }
+
+    async fn acquire_retry(
+        limiter: &Arc<DirectLimiter>,
+        quota: &Arc<DailyQuota>,
+        now_unix: i64,
+        max_wait: Duration,
+    ) -> Result<(), &'static str> {
+        if tokio::time::timeout(max_wait, limiter.until_ready())
+            .await
+            .is_err()
+        {
+            return Err("rate_limit_timeout");
+        }
+        quota
+            .try_consume(now_unix)
+            .map_err(|_| "daily_quota_exceeded")
     }
 
     async fn acquire_upstream(
@@ -581,21 +731,45 @@ mod tests {
 
     #[tokio::test]
     async fn circuit_breaker_half_open_admits_single_probe() {
-        let cb = ProviderCircuit::new(2, Duration::from_millis(50));
+        let cb = Arc::new(ProviderCircuit::new(2, Duration::from_millis(50)));
         assert!(!cb.record_failure());
         assert!(cb.record_failure());
         assert!(cb.is_open());
 
         tokio::time::sleep(Duration::from_millis(65)).await;
-        // First caller after open duration wins the single half-open probe slot.
-        assert!(cb.check_allowed().is_ok());
-        // Concurrent second caller is rejected while probe is in flight.
-        assert!(cb.check_allowed().is_err());
+        // Non-mutating check_blocked / is_blocked must NOT consume the half-open probe slot.
+        assert!(!cb.is_blocked());
+        assert!(cb.check_blocked().is_ok());
 
-        // Success clears the probe slot and restores normal traffic.
-        cb.record_success();
-        assert!(cb.check_allowed().is_ok());
-        assert!(cb.check_allowed().is_ok());
+        // First caller after open duration wins the single half-open probe slot.
+        let p1 = cb.try_enter().expect("probe slot");
+        // Concurrent second caller is rejected while probe is in flight.
+        assert!(cb.is_blocked());
+        assert!(cb.try_enter().is_err());
+
+        // Dropping an unsettled permit releases the probe slot immediately.
+        drop(p1);
+        assert!(!cb.is_blocked());
+        let p2 = cb.try_enter().expect("re-acquired probe slot");
+
+        // Neutral outcome (e.g. upstream 4xx/429) releases the probe without tripping the circuit.
+        p2.record_neutral();
+        assert!(!cb.is_blocked());
+
+        // Capture a pre-recovery permit; stale failure after recovery must not poison the healthy circuit.
+        let p3 = cb.try_enter().expect("probe before recovery");
+        let stale_gen = p3.generation;
+        p3.record_success();
+        let stale_permit = CircuitPermit {
+            circuit: Arc::clone(&cb),
+            is_probe: false,
+            generation: stale_gen,
+            settled: false,
+        };
+        assert!(!stale_permit.record_failure());
+        assert!(!cb.is_open());
+        assert!(!cb.record_failure());
+        assert!(!cb.is_open());
     }
 
     #[test]

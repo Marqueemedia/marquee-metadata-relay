@@ -9,8 +9,9 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
 
 use crate::allowlist::CanonicalRequest;
+use crate::cache::unix_now;
 use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
-use crate::limiter::ProviderCircuit;
+use crate::limiter::Limiters;
 use crate::metrics::Metrics;
 use crate::upstream::{
     UpstreamResponse, build_hardened_http_client, format_snippet, jittered_delay,
@@ -52,7 +53,7 @@ pub struct TvdbUpstreamClient {
     pin: Option<SecretString>,
     timeout: Duration,
     metrics: Arc<Metrics>,
-    circuit: Arc<ProviderCircuit>,
+    limiters: Limiters,
     jwt_cache: Arc<RwLock<Option<CachedJwt>>>,
     /// Serializes `/login` calls and records an optional cooldown deadline after login failures.
     login_backoff: Arc<Mutex<Option<Instant>>>,
@@ -65,7 +66,7 @@ impl TvdbUpstreamClient {
         pin: Option<SecretString>,
         timeout: Duration,
         metrics: Arc<Metrics>,
-        circuit: Arc<ProviderCircuit>,
+        limiters: Limiters,
     ) -> Result<Self> {
         let http = build_hardened_http_client(timeout, "TVDB")?;
 
@@ -76,7 +77,7 @@ impl TvdbUpstreamClient {
             pin: pin.filter(|p| !p.expose_secret().trim().is_empty()),
             timeout,
             metrics,
-            circuit,
+            limiters,
             jwt_cache: Arc::new(RwLock::new(None)),
             login_backoff: Arc::new(Mutex::new(None)),
         })
@@ -100,7 +101,14 @@ impl TvdbUpstreamClient {
             .map(|c| c.token.expose_secret().to_string())
     }
 
-    async fn login_locked(&self) -> Result<String> {
+    async fn login_locked(&self, max_wait: Duration) -> Result<String> {
+        if let Err(reason) = self
+            .limiters
+            .acquire_tvdb_retry(unix_now(), max_wait.min(Duration::from_secs(2)))
+            .await
+        {
+            bail!("Upstream TVDB v4 /login skipped ({reason})");
+        }
         Metrics::inc(&self.metrics.tvdb_logins_total);
         let url = format!("{}/login", self.base_url);
         let key = self.api_key.expose_secret().trim();
@@ -117,7 +125,7 @@ impl TvdbUpstreamClient {
         let resp = self
             .http
             .post(&url)
-            .timeout(TVDB_LOGIN_TIMEOUT)
+            .timeout(TVDB_LOGIN_TIMEOUT.min(max_wait))
             .header(header::ACCEPT, "application/json")
             .header(header::CONTENT_TYPE, "application/json")
             .body(body_bytes)
@@ -155,7 +163,7 @@ impl TvdbUpstreamClient {
         Ok(token)
     }
 
-    async fn token(&self) -> Result<String> {
+    async fn token(&self, max_wait: Duration) -> Result<String> {
         if let Some(tok) = self.cached_valid_token().await {
             return Ok(tok);
         }
@@ -168,7 +176,7 @@ impl TvdbUpstreamClient {
         {
             bail!("Upstream TVDB v4 /login temporarily in backoff after recent failure");
         }
-        match self.login_locked().await {
+        match self.login_locked(max_wait).await {
             Ok(tok) => {
                 *backoff_until = None;
                 Ok(tok)
@@ -195,18 +203,32 @@ impl TvdbUpstreamClient {
     pub async fn fetch(&self, req: &CanonicalRequest) -> Result<UpstreamResponse> {
         let url = format!("{}{}", self.base_url, req.upstream_path);
         let started = Instant::now();
+        // Keep retries comfortably inside the outer HTTP TimeoutLayer (`2 * timeout + 12s`).
+        let deadline = started + self.timeout.saturating_mul(2) + Duration::from_secs(4);
         let mut refreshed_auth = false;
         let mut retried_rate_limit = false;
         let mut retried_transient = false;
 
         for _ in 0..4 {
-            let token = self.token().await?;
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                bail!(
+                    "Upstream TVDB request timed out before retry for {}",
+                    req.upstream_path
+                );
+            };
+            let token = self.token(rem).await?;
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                bail!(
+                    "Upstream TVDB request timed out after login for {}",
+                    req.upstream_path
+                );
+            };
             let mut builder = self
                 .http
                 .get(&url)
                 .header(header::ACCEPT, "application/json")
                 .bearer_auth(&token)
-                .timeout(self.timeout);
+                .timeout(self.timeout.min(rem));
             if !req.query_pairs.is_empty() {
                 builder = builder.query(&req.query_pairs);
             }
@@ -224,6 +246,21 @@ impl TvdbUpstreamClient {
                             "Transient TVDB connection error; retrying once"
                         );
                         tokio::time::sleep(Duration::from_millis(50)).await;
+                        let Some(retry_rem) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            return Err(safe_err).with_context(|| {
+                                format!("Upstream TVDB request timed out for {}", req.upstream_path)
+                            });
+                        };
+                        if let Err(reason) = self
+                            .limiters
+                            .acquire_tvdb_retry(unix_now(), retry_rem.min(Duration::from_secs(2)))
+                            .await
+                        {
+                            return Err(safe_err).with_context(|| {
+                                format!("Upstream TVDB retry skipped ({reason})")
+                            });
+                        }
                         Metrics::inc(&self.metrics.tvdb.upstream_requests);
                         continue;
                     }
@@ -243,6 +280,19 @@ impl TvdbUpstreamClient {
                     "Upstream TVDB returned 401; invalidating cached JWT and retrying once"
                 );
                 self.invalidate_token_if_matches(&token).await;
+                let Some(retry_rem) = deadline.checked_duration_since(Instant::now()) else {
+                    bail!(
+                        "Upstream TVDB request timed out after 401 for {}",
+                        req.upstream_path
+                    );
+                };
+                if let Err(reason) = self
+                    .limiters
+                    .acquire_tvdb_retry(unix_now(), retry_rem.min(Duration::from_secs(2)))
+                    .await
+                {
+                    bail!("Upstream TVDB 401 retry skipped ({reason})");
+                }
                 Metrics::inc(&self.metrics.tvdb.upstream_requests);
                 continue;
             }
@@ -251,8 +301,11 @@ impl TvdbUpstreamClient {
                 Metrics::inc(&self.metrics.tvdb.upstream_429);
                 let retry_after = parse_retry_after_secs(&resp);
                 let delay = jittered_delay(retry_after);
-                self.circuit.record_rate_limit(delay);
-                if !retried_rate_limit && retry_after <= MAX_INLINE_429_RETRY_SECS {
+                self.limiters.tvdb_circuit().record_rate_limit(delay);
+                let has_time = deadline
+                    .checked_duration_since(Instant::now())
+                    .is_some_and(|rem| rem > delay + Duration::from_secs(1));
+                if !retried_rate_limit && retry_after <= MAX_INLINE_429_RETRY_SECS && has_time {
                     retried_rate_limit = true;
                     warn!(
                         path = %req.upstream_path,
@@ -260,6 +313,16 @@ impl TvdbUpstreamClient {
                         "Upstream TVDB returned 429; setting shared cooldown and retrying once"
                     );
                     tokio::time::sleep(delay).await;
+                    let Some(retry_rem) = deadline.checked_duration_since(Instant::now()) else {
+                        bail!("Upstream TVDB rate limited (deadline reached)");
+                    };
+                    if let Err(reason) = self
+                        .limiters
+                        .acquire_tvdb_retry(unix_now(), retry_rem.min(Duration::from_secs(2)))
+                        .await
+                    {
+                        bail!("Upstream TVDB rate limited (retry skipped: {reason})");
+                    }
                     Metrics::inc(&self.metrics.tvdb.upstream_requests);
                     continue;
                 }

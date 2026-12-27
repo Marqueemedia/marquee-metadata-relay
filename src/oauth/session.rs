@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, RawQuery, State};
@@ -343,6 +343,9 @@ async fn session_callback(
         };
 
         let prev = std::mem::replace(&mut sess.state, SessionState::Exchanging);
+        // Extend TTL briefly while the upstream code exchange is in flight so cleanup()
+        // cannot evict an active session right near the 5-minute expiry boundary.
+        sess.expires_at = Instant::now() + Duration::from_secs(30);
         let verifier = match prev {
             SessionState::Pending { code_verifier } => code_verifier,
             _ => unreachable!(),
@@ -505,22 +508,27 @@ async fn session_callback(
         .map(str::to_string)
         .or_else(|| Some("Bearer".to_string()));
 
-    {
+    let updated = {
         let mut map = broker.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        map.insert(
-            key,
-            OAuthSession {
-                poll_secret_hash,
-                state: SessionState::Authorized {
-                    access_token: SecretString::from(access_token),
-                    refresh_token,
-                    expires_in,
-                    created_at,
-                    token_type,
-                },
-                expires_at: Instant::now() + OAUTH_COMPLETED_TTL,
-            },
-        );
+        if let Some(sess) = map.get_mut(&key)
+            && matches!(sess.state, SessionState::Exchanging)
+        {
+            sess.poll_secret_hash = poll_secret_hash;
+            sess.state = SessionState::Authorized {
+                access_token: SecretString::from(access_token),
+                refresh_token,
+                expires_in,
+                created_at,
+                token_type,
+            };
+            sess.expires_at = Instant::now() + OAUTH_COMPLETED_TTL;
+            true
+        } else {
+            false
+        }
+    };
+    if !updated {
+        return oauth_html(StatusCode::BAD_REQUEST, HTML_OAUTH_ERROR);
     }
     Metrics::inc(&broker.metrics.oauth.sessions_authorized_total);
 

@@ -153,7 +153,7 @@ pub async fn dashboard_favicon_svg() -> Response<Body> {
 }
 
 pub async fn render_status_page(state: &AppState, headers: &HeaderMap) -> Response<Body> {
-    let db_ok = state.cache.health_check().await.is_ok();
+    let db_ok = state.cache.cached_health_check().await;
     let tmdb_enabled = state.tmdb_upstream.is_some();
     let tvdb_enabled = state.tvdb_upstream.is_some();
     let tmdb_tripped = state.limiters.tmdb_circuit().is_open();

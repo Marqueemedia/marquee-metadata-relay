@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -31,6 +31,7 @@ const FREELIST_VACUUM_THRESHOLD_PAGES: i64 = 500;
 const COMPRESS_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
 const DECOMPRESS_OFFLOAD_THRESHOLD_BYTES: usize = 16 * 1024;
 const STATS_CACHE_TTL_SECS: i64 = 30;
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_DECOMPRESSED_BYTES: usize = DEFAULT_MAX_UPSTREAM_BYTES;
 
 #[derive(Debug)]
@@ -243,6 +244,7 @@ pub struct CacheStore {
     l2_max_bytes: u64,
     pending_touches: Arc<Mutex<HashMap<String, i64>>>,
     l2_stats: Arc<CachedL2Stats>,
+    health_cache: Arc<Mutex<Option<(Instant, bool)>>>,
     io_stats: Arc<CacheIoStats>,
 }
 
@@ -271,6 +273,27 @@ impl CacheStore {
             .connect_with(write_opts)
             .await
             .context("Failed to open SQLite L2 write pool")?;
+
+        // Existing databases created before `auto_vacuum = INCREMENTAL` ignore incremental_vacuum
+        // until switched to mode 2 and rebuilt once with VACUUM.
+        let current_auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&write_db)
+            .await
+            .unwrap_or(0);
+        if current_auto_vacuum != 2 {
+            info!(
+                previous_auto_vacuum = current_auto_vacuum,
+                "Migrating SQLite L2 database to auto_vacuum=INCREMENTAL with one-time VACUUM"
+            );
+            sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+                .execute(&write_db)
+                .await
+                .context("Failed setting PRAGMA auto_vacuum=INCREMENTAL")?;
+            sqlx::query("VACUUM")
+                .execute(&write_db)
+                .await
+                .context("Failed running one-time VACUUM for incremental auto_vacuum")?;
+        }
 
         sqlx::query(
             r#"
@@ -380,6 +403,7 @@ impl CacheStore {
             l2_max_bytes,
             pending_touches: Arc::new(Mutex::new(HashMap::new())),
             l2_stats: Arc::new(CachedL2Stats::default()),
+            health_cache: Arc::new(Mutex::new(None)),
             io_stats: Arc::new(CacheIoStats::default()),
         };
 
@@ -951,6 +975,23 @@ impl CacheStore {
         Ok(())
     }
 
+    /// Cached 2-second wrapper around [`Self::health_check`] so unauthenticated `/healthz`
+    /// traffic cannot contend with the 4-connection SQLite read pool.
+    pub async fn cached_health_check(&self) -> bool {
+        {
+            let guard = self.health_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((checked_at, ok)) = *guard
+                && checked_at.elapsed() < HEALTH_CACHE_TTL
+            {
+                return ok;
+            }
+        }
+        let ok = self.health_check().await.is_ok();
+        let mut guard = self.health_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((Instant::now(), ok));
+        ok
+    }
+
     pub async fn shutdown(&self) {
         self.flush_pending_touches().await;
         self.read_db.close().await;
@@ -1308,6 +1349,44 @@ mod tests {
         assert_eq!(stats.expired_deleted, 1);
         assert!(stats.lru_deleted > 0);
         assert!(store.entry_count().await < 40);
+    }
+
+    #[tokio::test]
+    async fn migrates_existing_db_to_incremental_auto_vacuum() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        // Create a legacy DB explicitly with auto_vacuum = NONE (0).
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .pragma("auto_vacuum", "NONE")
+            .journal_mode(SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE dummy (id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(before, 0);
+        pool.close().await;
+
+        let store = CacheStore::open(&db_path, 4 * 1024 * 1024, 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        let after: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&store.read_db)
+            .await
+            .unwrap();
+        assert_eq!(after, 2);
+        assert!(store.cached_health_check().await);
     }
 
     #[tokio::test]

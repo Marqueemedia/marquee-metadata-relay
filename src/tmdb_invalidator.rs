@@ -10,15 +10,17 @@ use crate::allowlist::{CachePolicy, CanonicalRequest, RouteFamily};
 use crate::cache::unix_now;
 use crate::metrics::Metrics;
 use crate::routes::AppState;
-use crate::upstream::classify_upstream_error;
+use crate::upstream::{classify_upstream_error, should_trip_circuit};
 
 const META_TMDB_CHANGES_DATE: &str = "tmdb_changes_last_date";
-const MAX_PAGES_PER_RESOURCE: u32 = 10;
-const MAX_INVALIDATIONS_PER_RESOURCE: usize = 2000;
+const META_TMDB_MOVIE_CURSOR: &str = "tmdb_changes_movie_cursor";
+const META_TMDB_TV_CURSOR: &str = "tmdb_changes_tv_cursor";
+const MAX_PAGES_PER_RESOURCE: u32 = 25;
+const MAX_INVALIDATIONS_PER_RESOURCE: usize = 5000;
 const MAX_SEEN_IDS_PER_DAY: usize = 50_000;
 
-/// Tracks TMDB movie/TV IDs already invalidated on the current UTC date so hourly `/changes`
-/// syncs do not re-invalidate the exact same titles every hour for the rest of the day.
+/// Tracks TMDB movie/TV IDs already invalidated across a rolling 2-day UTC window so
+/// hourly `/changes` syncs and UTC midnight rollovers do not re-invalidate the same titles.
 #[derive(Default)]
 pub struct TmdbDailySeen {
     inner: Mutex<DailySeenState>,
@@ -29,6 +31,20 @@ struct DailySeenState {
     utc_date: String,
     movies: HashSet<i64>,
     tv: HashSet<i64>,
+    prev_date: String,
+    prev_movies: HashSet<i64>,
+    prev_tv: HashSet<i64>,
+}
+
+impl DailySeenState {
+    fn rotate_for_date(&mut self, utc_date: &str) {
+        if self.utc_date == utc_date {
+            return;
+        }
+        self.prev_date = std::mem::replace(&mut self.utc_date, utc_date.to_string());
+        self.prev_movies = std::mem::take(&mut self.movies);
+        self.prev_tv = std::mem::take(&mut self.tv);
+    }
 }
 
 impl TmdbDailySeen {
@@ -43,33 +59,23 @@ impl TmdbDailySeen {
         tv: &BTreeSet<i64>,
     ) -> (Vec<i64>, Vec<i64>) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.utc_date != utc_date {
-            guard.utc_date.clear();
-            guard.utc_date.push_str(utc_date);
-            guard.movies.clear();
-            guard.tv.clear();
-        }
+        guard.rotate_for_date(utc_date);
         let unseen_movies = movies
             .iter()
             .copied()
-            .filter(|id| !guard.movies.contains(id))
+            .filter(|id| !guard.movies.contains(id) && !guard.prev_movies.contains(id))
             .collect();
         let unseen_tv = tv
             .iter()
             .copied()
-            .filter(|id| !guard.tv.contains(id))
+            .filter(|id| !guard.tv.contains(id) && !guard.prev_tv.contains(id))
             .collect();
         (unseen_movies, unseen_tv)
     }
 
     pub fn mark_seen(&self, utc_date: &str, movies: &[i64], tv: &[i64]) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.utc_date != utc_date {
-            guard.utc_date.clear();
-            guard.utc_date.push_str(utc_date);
-            guard.movies.clear();
-            guard.tv.clear();
-        }
+        guard.rotate_for_date(utc_date);
         for &id in movies {
             if guard.movies.len() >= MAX_SEEN_IDS_PER_DAY {
                 break;
@@ -107,12 +113,24 @@ pub async fn sync_tmdb_changes_once(state: &AppState) -> Result<u64> {
     res
 }
 
+fn parse_cursor(raw: Option<String>, now_unix: i64) -> Option<(String, String, u32)> {
+    let text = raw?;
+    let mut parts = text.split('|');
+    let start = parts.next()?.trim();
+    let end = parts.next()?.trim();
+    let page: u32 = parts.next()?.trim().parse().ok()?;
+    if page == 0 || !is_recent_date(start, now_unix) || !is_recent_date(end, now_unix) {
+        return None;
+    }
+    Some((start.to_string(), end.to_string(), page))
+}
+
 async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
     let Some(ref tmdb) = state.tmdb_upstream else {
         return Ok(0);
     };
 
-    if state.limiters.tmdb_circuit().check_allowed().is_err() {
+    if state.limiters.tmdb_circuit().is_blocked() {
         debug!("Skipping TMDB changes sync: circuit/cooldown active");
         return Ok(0);
     }
@@ -121,7 +139,7 @@ async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
     let today = format_utc_date(now);
     let yesterday = format_utc_date(now.saturating_sub(86_400));
     let persisted = state.cache.get_meta(META_TMDB_CHANGES_DATE).await?;
-    let start_date = persisted
+    let default_start = persisted
         .filter(|d| is_recent_date(d, now))
         .unwrap_or(yesterday);
 
@@ -129,14 +147,24 @@ async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
     let mut tv_ids = BTreeSet::new();
     let mut all_exhausted = true;
 
-    for (endpoint, bucket) in [
-        ("/movie/changes", &mut movie_ids),
-        ("/tv/changes", &mut tv_ids),
+    for (endpoint, cursor_key, bucket) in [
+        ("/movie/changes", META_TMDB_MOVIE_CURSOR, &mut movie_ids),
+        ("/tv/changes", META_TMDB_TV_CURSOR, &mut tv_ids),
     ] {
-        let mut page = 1u32;
+        // Resume an unfinished window from its persisted page cursor so pages > 25 are reached
+        // instead of stalling on the lowest numeric TMDB IDs forever.
+        let (start_date, end_date, start_page) =
+            parse_cursor(state.cache.get_meta(cursor_key).await?, now)
+                .unwrap_or_else(|| (default_start.clone(), today.clone(), 1));
+
+        let mut page = start_page;
+        let mut pages_this_tick = 0u32;
+        let mut resource_done = false;
+        let mut next_cursor_page: Option<u32> = None;
+
         loop {
-            if page > MAX_PAGES_PER_RESOURCE {
-                all_exhausted = false;
+            if pages_this_tick >= MAX_PAGES_PER_RESOURCE {
+                next_cursor_page = Some(page);
                 break;
             }
             let Some(_permit) = state.limiters.acquire_tmdb_upstream_swr().await else {
@@ -144,7 +172,16 @@ async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
                     endpoint,
                     page, "Pausing TMDB changes sync tick: upstream concurrency busy"
                 );
-                all_exhausted = false;
+                next_cursor_page = Some(page);
+                break;
+            };
+
+            let Ok(circuit_permit) = state.limiters.tmdb_circuit().try_enter() else {
+                debug!(
+                    endpoint,
+                    page, "Pausing TMDB changes sync tick: circuit/cooldown active"
+                );
+                next_cursor_page = Some(page);
                 break;
             };
 
@@ -153,19 +190,19 @@ async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
                     endpoint,
                     page, "Pausing TMDB changes sync tick: daily TMDB quota exhausted"
                 );
-                all_exhausted = false;
+                next_cursor_page = Some(page);
                 break;
             }
 
             let req = CanonicalRequest {
                 upstream_path: endpoint.to_string(),
                 query_pairs: vec![
-                    ("end_date".to_string(), today.clone()),
+                    ("end_date".to_string(), end_date.clone()),
                     ("page".to_string(), page.to_string()),
                     ("start_date".to_string(), start_date.clone()),
                 ],
                 cache_key: format!(
-                    "{endpoint}?end_date={today}&page={page}&start_date={start_date}"
+                    "{endpoint}?end_date={end_date}&page={page}&start_date={start_date}"
                 ),
                 policy: CachePolicy::DISCOVER_L1_2H,
                 route_family: RouteFamily::Discover,
@@ -174,21 +211,26 @@ async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
             Metrics::inc(&state.metrics.tmdb.upstream_requests);
             let resp = match tmdb.fetch(&req).await {
                 Ok(r) => {
-                    state.limiters.tmdb_circuit().record_success();
+                    circuit_permit.record_success();
                     r
                 }
                 Err(e) => {
-                    state
-                        .metrics
-                        .tmdb
-                        .record_upstream_error(classify_upstream_error(&e));
-                    state.limiters.tmdb_circuit().record_failure();
+                    let kind = classify_upstream_error(&e);
+                    state.metrics.tmdb.record_upstream_error(kind);
+                    if should_trip_circuit(kind) {
+                        circuit_permit.record_failure();
+                    } else {
+                        circuit_permit.record_neutral();
+                    }
+                    let cursor_val = format!("{start_date}|{end_date}|{page}");
+                    let _ = state.cache.set_meta(cursor_key, &cursor_val).await;
                     return Err(e);
                 }
             };
 
+            pages_this_tick += 1;
             if resp.status_code != 200 {
-                all_exhausted = false;
+                next_cursor_page = Some(page);
                 break;
             }
 
@@ -209,14 +251,25 @@ async fn sync_tmdb_changes_once_inner(state: &AppState) -> Result<u64> {
                 }
             }
 
-            if hit_cap {
-                all_exhausted = false;
+            if page >= total_pages || items.is_empty() {
+                resource_done = true;
                 break;
             }
-            if page >= total_pages || items.is_empty() {
+            if hit_cap {
+                next_cursor_page = Some(page + 1);
                 break;
             }
             page += 1;
+        }
+
+        if resource_done {
+            state.cache.set_meta(cursor_key, "").await?;
+        } else {
+            all_exhausted = false;
+            if let Some(np) = next_cursor_page {
+                let cursor_val = format!("{start_date}|{end_date}|{np}");
+                state.cache.set_meta(cursor_key, &cursor_val).await?;
+            }
         }
     }
 

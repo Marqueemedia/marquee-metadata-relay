@@ -13,8 +13,8 @@ use bytes::Bytes;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use tokio_util::task::TaskTracker;
-use tower::limit::ConcurrencyLimitLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -33,7 +33,7 @@ use crate::oauth::{OAuthBroker, oauth_router};
 use crate::singleflight::{SharedSingleflight, Singleflight};
 use crate::tmdb_invalidator::{TmdbDailySeen, days_from_civil};
 use crate::tvdb_upstream::TvdbUpstreamClient;
-use crate::upstream::{UpstreamClient, classify_upstream_error};
+use crate::upstream::{UpstreamClient, classify_upstream_error, should_trip_circuit};
 
 const JSON_POLICY_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
 
@@ -151,7 +151,7 @@ impl AppState {
                 tok.clone(),
                 cfg.upstream_timeout,
                 Arc::clone(&metrics),
-                Arc::clone(limiters.tmdb_circuit()),
+                limiters.clone(),
             )?),
             None => None,
         };
@@ -162,7 +162,7 @@ impl AppState {
                 cfg.tvdb_pin.clone(),
                 cfg.upstream_timeout,
                 Arc::clone(&metrics),
-                Arc::clone(limiters.tvdb_circuit()),
+                limiters.clone(),
             )?),
             None => None,
         };
@@ -245,9 +245,11 @@ pub fn build_router(state: AppState) -> Router {
 
     let oauth = state.oauth.clone();
     let metrics_state = state.clone();
-    // Apply CompressionLayer only to metadata/info routes so OAuth token responses are never
-    // gzip-compressed over TLS (avoids wasted CPU and BREACH compression side-channel surface).
-    let api_router = Router::new()
+    let proxy_sem = Arc::new(Semaphore::new(max_concurrent));
+
+    // Control plane (`/`, `/healthz`, `/metrics`, `/dashboard*`) is NOT gated by the proxy
+    // concurrency semaphore so health checks and telemetry remain responsive under load spikes.
+    let control_router = Router::new()
         .route("/", get(root_info))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_handler))
@@ -264,14 +266,27 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::web::dashboard_favicon_svg),
         )
         .route("/dashboard/api/probe", get(crate::web::dashboard_probe))
+        .layer(CompressionLayer::new())
+        .with_state(state.clone());
+
+    // Data plane (`/3/*`, `/v4/*`, and `/oauth/*`) fast-fails with 503 + Retry-After when saturated
+    // rather than queueing slow requests in RAM. CompressionLayer stays scoped away from `/oauth/*`.
+    let metadata_router = Router::new()
         .route("/3/{*path}", get(proxy_tmdb))
         .route("/v4/{*path}", get(proxy_tvdb))
         .layer(CompressionLayer::new())
         .with_state(state);
 
-    api_router
-        .nest("/oauth", oauth_router(oauth))
-        .layer(ConcurrencyLimitLayer::new(max_concurrent))
+    let data_router =
+        metadata_router
+            .nest("/oauth", oauth_router(oauth))
+            .layer(middleware::from_fn_with_state(
+                proxy_sem,
+                load_shed_middleware,
+            ));
+
+    control_router
+        .merge(data_router)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             request_timeout,
@@ -281,6 +296,17 @@ pub fn build_router(state: AppState) -> Router {
             record_http_status_middleware,
         ))
         .layer(trace_layer)
+}
+
+async fn load_shed_middleware(
+    State(sem): State<Arc<Semaphore>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    let Ok(_permit) = sem.try_acquire_owned() else {
+        return overloaded_response(Limiters::jittered_retry_after(2));
+    };
+    next.run(req).await
 }
 
 async fn record_http_status_middleware(
@@ -305,8 +331,10 @@ async fn record_http_status_middleware(
             MetricRoute::Other
         }
     };
-    if matches!(route, MetricRoute::OAuth) {
-        Metrics::inc(&state.metrics.oauth.requests_total);
+    match route {
+        MetricRoute::Provider(kind) => Metrics::inc(&kind.metrics(&state.metrics).requests_total),
+        MetricRoute::OAuth => Metrics::inc(&state.metrics.oauth.requests_total),
+        MetricRoute::Other => {}
     }
     let resp = next.run(req).await;
     match route {
@@ -356,8 +384,22 @@ async fn root_info(
         .into_response()
 }
 
-async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
-    let db_ok = state.cache.health_check().await.is_ok();
+async fn healthz(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let client_ip = extract_client_ip(
+        &headers,
+        peer.map(|Extension(c)| c.0),
+        state.trust_cf_header,
+        state.trust_xff_header,
+    );
+    if !client_ip.is_loopback() && !state.limiters.check_ip_hit(client_ip) {
+        return rate_limited_response(Limiters::jittered_retry_after(1));
+    }
+
+    let db_ok = state.cache.cached_health_check().await;
     let status = if db_ok {
         StatusCode::OK
     } else {
@@ -383,6 +425,7 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
             "l1_bytes": state.cache.l1_weighted_size(),
         })),
     )
+        .into_response()
 }
 
 async fn metrics_handler(
@@ -565,7 +608,6 @@ async fn proxy_provider(
     raw_query: Option<String>,
 ) -> Response<Body> {
     let pm = provider.metrics(&state.metrics);
-    Metrics::inc(&pm.requests_total);
 
     let client_ip = extract_client_ip(
         &headers,
@@ -791,7 +833,9 @@ fn spawn_background_revalidate(
     if state.singleflight.is_inflight(&canonical.cache_key) {
         return;
     }
-    if provider.circuit(&state.limiters).check_allowed().is_err() {
+    // Non-mutating pre-check so spawning an SWR task does not consume the half-open probe slot
+    // before `fetch_and_store` actually acquires permits and calls upstream.
+    if provider.circuit(&state.limiters).is_blocked() {
         provider
             .metrics(&state.metrics)
             .record_swr_refresh(SwrRefreshResult::Deferred);
@@ -862,7 +906,7 @@ async fn fetch_and_store(
     let pm = provider.metrics(&state.metrics);
     let circuit = provider.circuit(&state.limiters);
 
-    if let Err(retry_secs) = circuit.check_allowed() {
+    if let Err(retry_secs) = circuit.check_blocked() {
         return Err(FetchError::CircuitOpen(retry_secs));
     }
 
@@ -873,6 +917,10 @@ async fn fetch_and_store(
         (ProviderKind::Tvdb, true) => state.limiters.acquire_tvdb_upstream_swr().await,
     }
     .ok_or(FetchError::Overloaded)?;
+
+    // Claim any half-open probe slot atomically with an RAII guard right before calling upstream.
+    // If daily quota rejects or this task is dropped/cancelled, the guard releases the slot immediately.
+    let circuit_permit = circuit.try_enter().map_err(FetchError::CircuitOpen)?;
 
     let quota = provider.quota(&state.limiters);
     if let Err(retry_secs) = quota.try_consume(unix_now()) {
@@ -899,16 +947,21 @@ async fn fetch_and_store(
 
     let upstream_resp = match upstream_res {
         Ok(r) => {
-            circuit.record_success();
+            circuit_permit.record_success();
             r
         }
         Err(e) => {
-            pm.record_upstream_error(classify_upstream_error(&e));
-            if circuit.record_failure() {
-                warn!(
-                    provider = provider.label(),
-                    "Provider circuit breaker tripped open after consecutive upstream failures"
-                );
+            let kind = classify_upstream_error(&e);
+            pm.record_upstream_error(kind);
+            if should_trip_circuit(kind) {
+                if circuit_permit.record_failure() {
+                    warn!(
+                        provider = provider.label(),
+                        "Provider circuit breaker tripped open after consecutive upstream failures"
+                    );
+                }
+            } else {
+                circuit_permit.record_neutral();
             }
             return Err(FetchError::Upstream(e.to_string()));
         }
@@ -952,13 +1005,11 @@ async fn fetch_and_store(
         .map_err(|e| FetchError::Upstream(e.to_string()))?,
     );
 
+    // Never persist negative 404 entries to SQLite L2 so random-ID scans cannot evict real 200 rows.
+    let persist_l2 = effective_policy.persist_l2 && upstream_resp.status_code == 200;
     state
         .cache
-        .put(
-            canonical.cache_key.clone(),
-            entry.clone(),
-            effective_policy.persist_l2,
-        )
+        .put(canonical.cache_key.clone(), entry.clone(), persist_l2)
         .await;
     Ok(entry)
 }

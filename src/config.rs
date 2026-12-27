@@ -78,23 +78,20 @@ impl OAuthConfig {
         )?;
 
         // Reuse TMDB_API_TOKEN as TMDB v4 Read Access Token if TMDB_V4_READ_TOKEN is unset and
-        // TMDB_API_TOKEN looks like a JWT v4 bearer token.
-        let tmdb_v4_read_token = opt_secret_env("TMDB_V4_READ_TOKEN").or_else(|| {
-            tmdb_api_token.and_then(|tok| {
-                let raw = tok.expose_secret().trim();
-                let stripped =
-                    if raw.len() > 7 && raw.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
-                        raw[7..].trim()
+        // TMDB_API_TOKEN looks like a JWT v4 bearer token. Also strip accidental leading `Bearer `
+        // when TMDB_V4_READ_TOKEN is provided explicitly.
+        let tmdb_v4_read_token = opt_secret_env("TMDB_V4_READ_TOKEN")
+            .map(|tok| SecretString::from(strip_bearer_prefix(tok.expose_secret()).to_string()))
+            .or_else(|| {
+                tmdb_api_token.and_then(|tok| {
+                    let stripped = strip_bearer_prefix(tok.expose_secret());
+                    if stripped.len() > 60 && stripped.contains('.') {
+                        Some(SecretString::from(stripped.to_string()))
                     } else {
-                        raw
-                    };
-                if stripped.len() > 60 && stripped.contains('.') {
-                    Some(SecretString::from(stripped.to_string()))
-                } else {
-                    None
-                }
-            })
-        });
+                        None
+                    }
+                })
+            });
 
         let start_rpm = parse_env("OAUTH_START_RPM", 30u32)?.max(1);
         let poll_rpm = parse_env("OAUTH_POLL_RPM", 60u32)?.max(1);
@@ -225,7 +222,8 @@ impl Config {
 
         let cache_db_path = PathBuf::from(env_or("CACHE_DB_PATH", "/data/cache.db"));
         let l1_max_bytes = parse_env("L1_MAX_BYTES", 128 * 1024 * 1024)?;
-        let l2_max_bytes = parse_env("CACHE_MAX_BYTES", 2 * 1024 * 1024 * 1024)?;
+        let l2_max_bytes =
+            parse_env("CACHE_MAX_BYTES", 2 * 1024 * 1024 * 1024)?.max(16 * 1024 * 1024);
         let upstream_rps = parse_env("UPSTREAM_RPS", 35)?;
         let upstream_burst = parse_env("UPSTREAM_BURST", 40)?;
         let tvdb_upstream_rps = parse_env("TVDB_UPSTREAM_RPS", 15)?;
@@ -301,12 +299,24 @@ impl Config {
     }
 }
 
+pub(crate) fn strip_bearer_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() > 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    }
+}
+
 fn validate_http_url(key: &str, raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed =
         url::Url::parse(trimmed).map_err(|e| anyhow::anyhow!("Invalid {key}='{trimmed}': {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
         bail!("Invalid {key}='{trimmed}': must be an http:// or https:// URL with a host");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("Invalid {key}='{trimmed}': base URL must not contain query string or fragment");
     }
     Ok(trimmed.to_string())
 }
@@ -391,5 +401,10 @@ mod tests {
         assert!(validate_http_url("OAUTH_BASE_URL", "metadata.getmarquee.org").is_err());
         assert!(validate_http_url("OAUTH_BASE_URL", "ftp://example.com").is_err());
         assert!(validate_http_url("OAUTH_BASE_URL", "javascript:alert(1)").is_err());
+        assert!(validate_http_url("OAUTH_BASE_URL", "https://example.com?a=1").is_err());
+        assert!(validate_http_url("OAUTH_BASE_URL", "https://example.com#frag").is_err());
+        assert_eq!(strip_bearer_prefix("Bearer eyJ.abc.def"), "eyJ.abc.def");
+        assert_eq!(strip_bearer_prefix("BEARER   xyz"), "xyz");
+        assert_eq!(strip_bearer_prefix("xyz"), "xyz");
     }
 }

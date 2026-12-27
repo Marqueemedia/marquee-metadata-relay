@@ -138,7 +138,7 @@ pub(super) async fn simkl_pin_poll(
         return broker.upstream_error("simkl", "response_too_large");
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return oauth_json(StatusCode::OK, json!({ "status": "expired" }));
+        return broker.upstream_error("simkl", "invalid_json");
     };
 
     let result = v.get("result").and_then(Value::as_str).unwrap_or("");

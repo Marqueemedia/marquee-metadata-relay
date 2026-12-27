@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -8,8 +7,9 @@ use secrecy::{ExposeSecret, SecretString};
 use tracing::warn;
 
 use crate::allowlist::CanonicalRequest;
+use crate::cache::unix_now;
 use crate::config::DEFAULT_MAX_UPSTREAM_BYTES;
-use crate::limiter::ProviderCircuit;
+use crate::limiter::Limiters;
 use crate::metrics::{Metrics, UpstreamErrorKind};
 
 const ERROR_SNIPPET_MAX_BYTES: usize = 256;
@@ -29,8 +29,8 @@ pub struct UpstreamClient {
     base_url: String,
     token: SecretString,
     timeout: Duration,
-    metrics: Arc<Metrics>,
-    circuit: Arc<ProviderCircuit>,
+    metrics: std::sync::Arc<Metrics>,
+    limiters: Limiters,
 }
 
 impl UpstreamClient {
@@ -38,8 +38,8 @@ impl UpstreamClient {
         base_url: String,
         token: SecretString,
         timeout: Duration,
-        metrics: Arc<Metrics>,
-        circuit: Arc<ProviderCircuit>,
+        metrics: std::sync::Arc<Metrics>,
+        limiters: Limiters,
     ) -> Result<Self> {
         let http = build_hardened_http_client(timeout, "TMDB")?;
 
@@ -49,7 +49,7 @@ impl UpstreamClient {
             token,
             timeout,
             metrics,
-            circuit,
+            limiters,
         })
     }
 
@@ -71,15 +71,23 @@ impl UpstreamClient {
     pub async fn fetch(&self, req: &CanonicalRequest) -> Result<UpstreamResponse> {
         let url = format!("{}{}", self.base_url, req.upstream_path);
         let started = Instant::now();
+        // Keep retries comfortably inside the outer HTTP TimeoutLayer (`2 * timeout + 12s`).
+        let deadline = started + self.timeout.saturating_mul(2) + Duration::from_secs(4);
         let mut retried_rate_limit = false;
         let mut retried_transient = false;
 
         for _ in 0..3 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                bail!(
+                    "Upstream TMDB request timed out before retry for {}",
+                    req.upstream_path
+                );
+            };
             let mut builder = self
                 .http
                 .get(&url)
                 .header(header::ACCEPT, "application/json")
-                .timeout(self.timeout);
+                .timeout(self.timeout.min(rem));
             if self.is_v4_bearer() {
                 builder = builder.bearer_auth(self.normalized_token());
             } else {
@@ -102,6 +110,21 @@ impl UpstreamClient {
                             "Transient TMDB connection error; retrying once"
                         );
                         tokio::time::sleep(Duration::from_millis(50)).await;
+                        let Some(retry_rem) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            return Err(safe_err).with_context(|| {
+                                format!("Upstream TMDB request timed out for {}", req.upstream_path)
+                            });
+                        };
+                        if let Err(reason) = self
+                            .limiters
+                            .acquire_tmdb_retry(unix_now(), retry_rem.min(Duration::from_secs(2)))
+                            .await
+                        {
+                            return Err(safe_err).with_context(|| {
+                                format!("Upstream TMDB retry skipped ({reason})")
+                            });
+                        }
                         Metrics::inc(&self.metrics.tmdb.upstream_requests);
                         continue;
                     }
@@ -117,8 +140,11 @@ impl UpstreamClient {
                 Metrics::inc(&self.metrics.tmdb.upstream_429);
                 let retry_after = parse_retry_after_secs(&resp);
                 let delay = jittered_delay(retry_after);
-                self.circuit.record_rate_limit(delay);
-                if !retried_rate_limit && retry_after <= MAX_INLINE_429_RETRY_SECS {
+                self.limiters.tmdb_circuit().record_rate_limit(delay);
+                let has_time = deadline
+                    .checked_duration_since(Instant::now())
+                    .is_some_and(|rem| rem > delay + Duration::from_secs(1));
+                if !retried_rate_limit && retry_after <= MAX_INLINE_429_RETRY_SECS && has_time {
                     retried_rate_limit = true;
                     warn!(
                         path = %req.upstream_path,
@@ -126,6 +152,16 @@ impl UpstreamClient {
                         "Upstream TMDB returned 429; setting shared cooldown and retrying once"
                     );
                     tokio::time::sleep(delay).await;
+                    let Some(retry_rem) = deadline.checked_duration_since(Instant::now()) else {
+                        bail!("Upstream TMDB rate limited (deadline reached)");
+                    };
+                    if let Err(reason) = self
+                        .limiters
+                        .acquire_tmdb_retry(unix_now(), retry_rem.min(Duration::from_secs(2)))
+                        .await
+                    {
+                        bail!("Upstream TMDB rate limited (retry skipped: {reason})");
+                    }
                     Metrics::inc(&self.metrics.tmdb.upstream_requests);
                     continue;
                 }
@@ -278,6 +314,16 @@ pub(crate) fn format_snippet(snippet: &str) -> String {
     } else {
         format!(": {snippet}")
     }
+}
+
+/// Returns `true` for upstream error kinds that reflect provider health and should count
+/// toward tripping the global circuit breaker. Client-triggered `4xx`/`429` and oversized payloads
+/// return `false` so malformed client requests can never DoS the entire relay.
+pub fn should_trip_circuit(kind: UpstreamErrorKind) -> bool {
+    !matches!(
+        kind,
+        UpstreamErrorKind::Http4xx | UpstreamErrorKind::TooLarge
+    )
 }
 
 /// Classifies an upstream error into a low-cardinality Grafana/Prometheus taxonomy label.

@@ -135,10 +135,14 @@ pub(super) async fn tmdb_poll(
     };
 
     let status = resp.status().as_u16();
-    let bytes = read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES)
-        .await
-        .unwrap_or_default();
-    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+    let bytes = match read_bounded_bytes(resp, MAX_OAUTH_RESP_BYTES).await {
+        Ok(b) => b,
+        Err(_) => return broker.upstream_error("tmdb", "read_error"),
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return broker.upstream_error("tmdb", "invalid_json");
+    };
+    let parsed = Some(v);
 
     if status == 200
         && let Some(ref v) = parsed

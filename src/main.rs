@@ -1,19 +1,25 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::Router;
+use axum::extract::ConnectInfo;
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as HttpServerBuilder;
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tower::ServiceExt;
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use marquee_metadata_relay::cache::unix_now;
 use marquee_metadata_relay::config::Config;
 use marquee_metadata_relay::routes::{AppState, build_router};
 use marquee_metadata_relay::tmdb_invalidator::sync_tmdb_changes_once;
-use marquee_metadata_relay::tvdb_invalidator::{
-    sync_tvdb_episode_updates_once, sync_tvdb_updates_once,
-};
+use marquee_metadata_relay::tvdb_invalidator::sync_tvdb_all_updates_once;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -85,11 +91,8 @@ async fn main() -> Result<()> {
                 tokio::select! {
                     _ = sync_cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        if let Err(e) = sync_tvdb_updates_once(&sync_state).await {
-                            warn!(error = %e, "Background TVDB series /updates invalidation poll failed");
-                        }
-                        if let Err(e) = sync_tvdb_episode_updates_once(&sync_state).await {
-                            warn!(error = %e, "Background TVDB episodes /updates invalidation poll failed");
+                        if let Err(e) = sync_tvdb_all_updates_once(&sync_state).await {
+                            warn!(error = %e, "Background TVDB /updates invalidation poll failed");
                         }
                     }
                 }
@@ -152,13 +155,7 @@ async fn main() -> Result<()> {
         "marquee-metadata-relay listening"
     );
 
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal(cancel.clone()))
-    .await
-    .context("HTTP server error")?;
+    serve_http(listener, router, shutdown_signal(cancel.clone())).await?;
 
     cancel.cancel();
     let _ = maint_handle.await;
@@ -173,16 +170,84 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Serves HTTP/1.1 & HTTP/2 connections with `tcp_nodelay`, a 10-second HTTP/1 header read
+/// timeout (protecting against slow-header stalls), `ConnectInfo<SocketAddr>`, and bounded
+/// graceful shutdown draining.
+async fn serve_http(
+    listener: TcpListener,
+    router: Router,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, remote_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        warn!(error = %e, "TCP accept error");
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let io = TokioIo::new(stream);
+                let router_clone = router.clone();
+                let service = TowerToHyperService::new(
+                    router_clone.map_request(move |mut req: hyper::Request<Incoming>| {
+                        req.extensions_mut().insert(ConnectInfo(remote_addr));
+                        req.map(axum::body::Body::new)
+                    }),
+                );
+                let mut http_builder = HttpServerBuilder::new(TokioExecutor::new());
+                http_builder
+                    .http1()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(10))
+                    .keep_alive(true);
+                let watcher = graceful.watcher();
+                tokio::spawn(async move {
+                    let conn = http_builder.serve_connection(io, service);
+                    if let Err(err) = watcher.watch(conn).await {
+                        debug!(error = %err, "HTTP connection closed with error");
+                    }
+                });
+            }
+        }
+    }
+
+    if tokio::time::timeout(Duration::from_secs(10), graceful.shutdown())
+        .await
+        .is_err()
+    {
+        warn!("Timed out waiting for active HTTP connections to drain");
+    }
+    Ok(())
+}
+
 /// Built-in container healthcheck (`marquee-metadata-relay --healthcheck`) so the runtime
 /// Docker image does not require `curl`.
 async fn run_healthcheck() -> i32 {
-    let port = std::env::var("BIND_ADDR")
+    let (host, port) = std::env::var("BIND_ADDR")
         .ok()
         .and_then(|raw| raw.trim().parse::<SocketAddr>().ok())
-        .map(|addr| addr.port())
-        .unwrap_or(8080);
-    let url = format!("http://127.0.0.1:{port}/healthz");
+        .map(|addr| {
+            let host = match addr.ip() {
+                IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            (host, addr.port())
+        })
+        .unwrap_or_else(|| ("127.0.0.1".to_string(), 8080));
+    let url = format!("http://{host}:{port}/healthz");
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(4))
         .build()
     {

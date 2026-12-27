@@ -57,7 +57,7 @@ const OAUTH_INFLIGHT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const PKCE_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-";
 
-const HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
+const HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 
 type KeyedIpLimiter = RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultClock>;
 
@@ -414,6 +414,7 @@ pub(super) fn oauth_html(status: StatusCode, html: &'static str) -> Response<Bod
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(HTML_CSP),
     );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     apply_oauth_security_headers(headers);
     resp
 }
