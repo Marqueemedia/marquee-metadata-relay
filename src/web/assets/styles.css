@@ -149,6 +149,12 @@ body {
   flex-direction: column;
 }
 
+/* Ensure boolean `hidden` always wins over author display rules (e.g. .banner, .btn, .probe-result)
+   without breaking `hidden="until-found"` on inactive tab panels. */
+[hidden]:not([hidden="until-found"]) {
+  display: none !important;
+}
+
 code,
 pre {
   font-family: var(--font-mono);

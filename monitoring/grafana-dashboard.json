@@ -146,6 +146,62 @@
       },
       "fieldConfig": {
         "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.7
+              },
+              {
+                "color": "green",
+                "value": 0.9
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 1
+      },
+      "id": 100,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(marquee_relay_cache_events_total{provider=~\"$provider\",result=~\"hit_l1|hit_l2|stale|stale_if_error|not_modified_304\"}) / clamp_min(sum(marquee_relay_requests_total{provider=~\"$provider\"}), 1)",
+          "legendFormat": "All-Time Hit Ratio",
+          "refId": "A"
+        }
+      ],
+      "title": "Origin Cache Hit Ratio (All-Time)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
           "unit": "reqps",
           "thresholds": {
             "mode": "absolute",
@@ -161,8 +217,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 4,
+        "w": 3,
+        "x": 8,
         "y": 1
       },
       "id": 3,
@@ -213,8 +269,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 8,
+        "w": 3,
+        "x": 11,
         "y": 1
       },
       "id": 4,
@@ -267,8 +323,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 12,
+        "w": 3,
+        "x": 14,
         "y": 1
       },
       "id": 5,
@@ -332,7 +388,7 @@
       "gridPos": {
         "h": 4,
         "w": 4,
-        "x": 16,
+        "x": 17,
         "y": 1
       },
       "id": 6,
@@ -377,8 +433,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 20,
+        "w": 3,
+        "x": 21,
         "y": 1
       },
       "id": 7,
