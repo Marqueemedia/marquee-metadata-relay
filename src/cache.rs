@@ -14,6 +14,7 @@ use moka::future::Cache as MokaCache;
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::allowlist::CACHE_SCHEMA_VERSION;
@@ -28,6 +29,12 @@ const EXPIRED_DELETE_MAX_BATCHES: usize = 50;
 /// Cap per-prune incremental vacuum to 2,000 pages (~8 MiB at 4 KiB pages) so large DBs never stall writers.
 const INCREMENTAL_VACUUM_PAGES: u32 = 2000;
 const FREELIST_VACUUM_THRESHOLD_PAGES: i64 = 500;
+const SQLITE_MMAP_SIZE_BYTES: &str = "268435456";
+const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: &str = "67108864";
+const SQLITE_PAGE_SIZE_BYTES: &str = "8192";
+const WRITE_QUEUE_CAPACITY: usize = 2048;
+const WRITE_BATCH_MAX: usize = 64;
+const OPTIMIZE_INTERVAL_SECS: i64 = 86_400;
 const COMPRESS_OFFLOAD_THRESHOLD_BYTES: usize = 32 * 1024;
 const DECOMPRESS_OFFLOAD_THRESHOLD_BYTES: usize = 16 * 1024;
 const STATS_CACHE_TTL_SECS: i64 = 30;
@@ -234,6 +241,105 @@ struct CacheIoStats {
     touches_flushed: AtomicU64,
 }
 
+enum WriteOp {
+    Put {
+        key: String,
+        entry: Arc<CachedEntry>,
+    },
+    Flush(oneshot::Sender<()>),
+}
+
+async fn run_l2_write_worker(
+    write_db: SqlitePool,
+    io_stats: Arc<CacheIoStats>,
+    mut rx: mpsc::Receiver<WriteOp>,
+) {
+    while let Some(first) = rx.recv().await {
+        let mut puts: HashMap<String, Arc<CachedEntry>> = HashMap::new();
+        let mut flushers: Vec<oneshot::Sender<()>> = Vec::new();
+        let mut drained = 1usize;
+
+        match first {
+            WriteOp::Put { key, entry } => {
+                puts.insert(key, entry);
+            }
+            WriteOp::Flush(tx) => flushers.push(tx),
+        }
+
+        while drained < WRITE_BATCH_MAX {
+            match rx.try_recv() {
+                Ok(WriteOp::Put { key, entry }) => {
+                    puts.insert(key, entry);
+                    drained += 1;
+                }
+                Ok(WriteOp::Flush(tx)) => {
+                    flushers.push(tx);
+                    drained += 1;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if !puts.is_empty() {
+            let batch_len = puts.len() as u64;
+            match write_db.begin().await {
+                Ok(mut tx) => {
+                    let mut failed = false;
+                    for (key, entry) in &puts {
+                        let res = sqlx::query(
+                            r#"
+                            INSERT INTO cache_entries
+                                (cache_key, status_code, body_gzip, content_etag, fetched_at, fresh_until, stale_until, last_hit_at)
+                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                            ON CONFLICT(cache_key) DO UPDATE SET
+                                status_code  = excluded.status_code,
+                                body_gzip    = excluded.body_gzip,
+                                content_etag = excluded.content_etag,
+                                fetched_at   = excluded.fetched_at,
+                                fresh_until  = excluded.fresh_until,
+                                stale_until  = excluded.stale_until,
+                                last_hit_at  = excluded.last_hit_at
+                            "#,
+                        )
+                        .bind(key)
+                        .bind(entry.status_code as i64)
+                        .bind(entry.body_gzip.as_ref())
+                        .bind(&entry.etag)
+                        .bind(entry.fetched_at)
+                        .bind(entry.fresh_until)
+                        .bind(entry.stale_until)
+                        .bind(entry.last_hit_at())
+                        .execute(&mut *tx)
+                        .await;
+
+                        if let Err(e) = res {
+                            warn!(error = %e, cache_key = %key, "SQLite L2 batched cache write failed");
+                            failed = true;
+                            break;
+                        }
+                    }
+
+                    if failed {
+                        let _ = tx.rollback().await;
+                        io_stats.write_errors.fetch_add(batch_len, Ordering::Relaxed);
+                    } else if let Err(e) = tx.commit().await {
+                        io_stats.write_errors.fetch_add(batch_len, Ordering::Relaxed);
+                        warn!(error = %e, batch_len, "SQLite L2 batched cache write commit failed");
+                    }
+                }
+                Err(e) => {
+                    io_stats.write_errors.fetch_add(batch_len, Ordering::Relaxed);
+                    warn!(error = %e, batch_len, "Failed to start SQLite transaction for batched L2 writes");
+                }
+            }
+        }
+
+        for flusher in flushers {
+            let _ = flusher.send(());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CacheStore {
     l1: MokaCache<String, Arc<CachedEntry>>,
@@ -241,9 +347,11 @@ pub struct CacheStore {
     write_db: SqlitePool,
     /// Multi-connection read-only pool serves concurrent L2 cache lookups without blocking on writers.
     read_db: SqlitePool,
+    write_tx: mpsc::Sender<WriteOp>,
     l2_max_bytes: u64,
     pending_touches: Arc<Mutex<HashMap<String, i64>>>,
     l2_stats: Arc<CachedL2Stats>,
+    last_optimize_ts: Arc<AtomicI64>,
     health_cache: Arc<Mutex<Option<(Instant, bool)>>>,
     io_stats: Arc<CacheIoStats>,
 }
@@ -261,11 +369,14 @@ impl CacheStore {
         let write_opts = SqliteConnectOptions::new()
             .filename(db_path)
             .create_if_missing(true)
+            .pragma("page_size", SQLITE_PAGE_SIZE_BYTES)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5))
             .pragma("temp_store", "MEMORY")
             .pragma("cache_size", "-16384")
+            .pragma("mmap_size", SQLITE_MMAP_SIZE_BYTES)
+            .pragma("journal_size_limit", SQLITE_JOURNAL_SIZE_LIMIT_BYTES)
             .pragma("auto_vacuum", "INCREMENTAL");
 
         let write_db = SqlitePoolOptions::new()
@@ -381,7 +492,8 @@ impl CacheStore {
             .read_only(true)
             .busy_timeout(Duration::from_secs(5))
             .pragma("temp_store", "MEMORY")
-            .pragma("cache_size", "-16384");
+            .pragma("cache_size", "-8192")
+            .pragma("mmap_size", SQLITE_MMAP_SIZE_BYTES);
 
         let read_db = SqlitePoolOptions::new()
             .max_connections(4)
@@ -396,18 +508,28 @@ impl CacheStore {
             })
             .build();
 
+        let io_stats = Arc::new(CacheIoStats::default());
+        let (write_tx, write_rx) = mpsc::channel::<WriteOp>(WRITE_QUEUE_CAPACITY);
+        tokio::spawn(run_l2_write_worker(
+            write_db.clone(),
+            io_stats.clone(),
+            write_rx,
+        ));
+
         let store = Self {
             l1,
             write_db,
             read_db,
+            write_tx,
             l2_max_bytes,
             pending_touches: Arc::new(Mutex::new(HashMap::new())),
             l2_stats: Arc::new(CachedL2Stats::default()),
+            last_optimize_ts: Arc::new(AtomicI64::new(unix_now())),
             health_cache: Arc::new(Mutex::new(None)),
-            io_stats: Arc::new(CacheIoStats::default()),
+            io_stats,
         };
 
-        let _ = store.refresh_l2_stats(unix_now()).await;
+        let _ = store.reconcile_l2_stats(unix_now()).await;
         Ok(store)
     }
 
@@ -578,6 +700,7 @@ impl CacheStore {
     /// Flushes all buffered `last_hit_at` updates to SQLite in bounded chunks so write locks
     /// stay short. On transient failure, remaining touches are re-queued up to `MAX_PENDING_TOUCHES`.
     pub async fn flush_pending_touches(&self) -> u64 {
+        self.flush_pending_writes().await;
         let batch: Vec<(String, i64)> = {
             let mut map = self
                 .pending_touches
@@ -666,42 +789,46 @@ impl CacheStore {
         }
     }
 
-    pub async fn put(&self, key: String, entry: Arc<CachedEntry>, persist_l2: bool) {
+    /// Drains all queued background L2 writes so subsequent SQLite reads/mutations observe them.
+    pub async fn flush_pending_writes(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.write_tx.send(WriteOp::Flush(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    /// Inserts into L1 immediately and queues L2 persistence on the background batched writer.
+    pub async fn put_background(&self, key: String, entry: Arc<CachedEntry>, persist_l2: bool) {
+        let already_in_l1 = self.l1.contains_key(&key);
         self.l1.insert(key.clone(), entry.clone()).await;
 
         if !persist_l2 {
             return;
         }
 
-        let res = sqlx::query(
-            r#"
-            INSERT INTO cache_entries
-                (cache_key, status_code, body_gzip, content_etag, fetched_at, fresh_until, stale_until, last_hit_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            ON CONFLICT(cache_key) DO UPDATE SET
-                status_code  = excluded.status_code,
-                body_gzip    = excluded.body_gzip,
-                content_etag = excluded.content_etag,
-                fetched_at   = excluded.fetched_at,
-                fresh_until  = excluded.fresh_until,
-                stale_until  = excluded.stale_until,
-                last_hit_at  = excluded.last_hit_at
-            "#,
-        )
-        .bind(&key)
-        .bind(entry.status_code as i64)
-        .bind(entry.body_gzip.as_ref())
-        .bind(&entry.etag)
-        .bind(entry.fetched_at)
-        .bind(entry.fresh_until)
-        .bind(entry.stale_until)
-        .bind(entry.last_hit_at())
-        .execute(&self.write_db)
-        .await;
+        if !already_in_l1 {
+            self.l2_stats.entries.fetch_add(1, Ordering::Relaxed);
+        }
 
-        if let Err(e) = res {
-            self.io_stats.write_errors.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %e, cache_key = %key, "SQLite L2 cache write failed");
+        let op = WriteOp::Put { key, entry };
+        match self.write_tx.try_send(op) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(op)) => {
+                if self.write_tx.send(op).await.is_err() {
+                    self.io_stats.write_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.io_stats.write_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Inserts into L1 and waits for L2 persistence to commit when `persist_l2` is true.
+    pub async fn put(&self, key: String, entry: Arc<CachedEntry>, persist_l2: bool) {
+        self.put_background(key, entry, persist_l2).await;
+        if persist_l2 {
+            self.flush_pending_writes().await;
         }
     }
 
@@ -719,6 +846,7 @@ impl CacheStore {
             return Ok(0);
         }
 
+        self.flush_pending_writes().await;
         let mut total_invalidated = 0u64;
 
         for chunk in ranges.chunks(INVALIDATE_CHUNK_SIZE) {
@@ -727,23 +855,16 @@ impl CacheStore {
 
             for (prefix, upper_bound) in chunk {
                 let keys: Vec<String> = sqlx::query_scalar(
-                    "SELECT cache_key FROM cache_entries WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0",
+                    r#"
+                    UPDATE cache_entries
+                    SET fresh_until = 0
+                    WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0
+                    RETURNING cache_key
+                    "#,
                 )
                 .bind(prefix)
                 .bind(upper_bound)
                 .fetch_all(&mut *tx)
-                .await?;
-
-                if keys.is_empty() {
-                    continue;
-                }
-
-                sqlx::query(
-                    "UPDATE cache_entries SET fresh_until = 0 WHERE cache_key >= ?1 AND cache_key < ?2 AND fresh_until > 0",
-                )
-                .bind(prefix)
-                .bind(upper_bound)
-                .execute(&mut *tx)
                 .await?;
 
                 invalidated_keys.extend(keys);
@@ -768,6 +889,7 @@ impl CacheStore {
             return Ok(0);
         }
 
+        self.flush_pending_writes().await;
         let mut total_invalidated = 0u64;
 
         for chunk in base_paths.chunks(INVALIDATE_CHUNK_SIZE) {
@@ -783,12 +905,14 @@ impl CacheStore {
 
                 let keys: Vec<String> = sqlx::query_scalar(
                     r#"
-                    SELECT cache_key FROM cache_entries
+                    UPDATE cache_entries
+                    SET fresh_until = 0
                     WHERE fresh_until > 0 AND (
                         cache_key = ?1
                         OR (cache_key >= ?2 AND cache_key < ?3)
                         OR (cache_key >= ?4 AND cache_key < ?5)
                     )
+                    RETURNING cache_key
                     "#,
                 )
                 .bind(base)
@@ -797,28 +921,6 @@ impl CacheStore {
                 .bind(&query_lo)
                 .bind(&query_hi)
                 .fetch_all(&mut *tx)
-                .await?;
-
-                if keys.is_empty() {
-                    continue;
-                }
-
-                sqlx::query(
-                    r#"
-                    UPDATE cache_entries SET fresh_until = 0
-                    WHERE fresh_until > 0 AND (
-                        cache_key = ?1
-                        OR (cache_key >= ?2 AND cache_key < ?3)
-                        OR (cache_key >= ?4 AND cache_key < ?5)
-                    )
-                    "#,
-                )
-                .bind(base)
-                .bind(&slash_lo)
-                .bind(&slash_hi)
-                .bind(&query_lo)
-                .bind(&query_hi)
-                .execute(&mut *tx)
                 .await?;
 
                 invalidated_keys.extend(keys);
@@ -879,6 +981,7 @@ impl CacheStore {
     }
 
     async fn prune_inner(&self, now: i64) -> Result<PruneStats> {
+        self.flush_pending_writes().await;
         let mut stats = PruneStats::default();
 
         // Delete expired rows in bounded batches so massive expiry waves never hold the write lock for seconds.
@@ -953,7 +1056,19 @@ impl CacheStore {
             .execute(&self.write_db)
             .await;
 
-        let l2 = self.refresh_l2_stats(now).await.unwrap_or_default();
+        let last_opt = self.last_optimize_ts.load(Ordering::Relaxed);
+        if now.saturating_sub(last_opt) >= OPTIMIZE_INTERVAL_SECS
+            && self
+                .last_optimize_ts
+                .compare_exchange(last_opt, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = sqlx::query("PRAGMA optimize")
+                .execute(&self.write_db)
+                .await;
+        }
+
+        let l2 = self.reconcile_l2_stats(now).await.unwrap_or_default();
         stats.db_size_bytes = l2.db_size_bytes;
         stats.freelist_bytes = l2.freelist_bytes;
 
@@ -993,6 +1108,7 @@ impl CacheStore {
     }
 
     pub async fn shutdown(&self) {
+        self.flush_pending_writes().await;
         self.flush_pending_touches().await;
         self.read_db.close().await;
         if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1035,8 +1151,9 @@ impl CacheStore {
         }
     }
 
+    /// Refreshes L2 page-based byte stats in O(1) without running `SELECT COUNT(*)`.
+    /// The entry counter is maintained in memory on inserts and reconciled at startup and prune.
     pub async fn refresh_l2_stats(&self, now: i64) -> Result<L2Stats> {
-        let entries = self.entry_count().await;
         let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
             .fetch_one(&self.read_db)
             .await?;
@@ -1049,8 +1166,8 @@ impl CacheStore {
         let ps = page_size.max(0) as u64;
         let db_size_bytes = (page_count.max(0) as u64).saturating_mul(ps);
         let freelist_bytes = (freelist_count.max(0) as u64).saturating_mul(ps);
+        let entries = self.l2_stats.entries.load(Ordering::Relaxed);
 
-        self.l2_stats.entries.store(entries, Ordering::Relaxed);
         self.l2_stats
             .db_size_bytes
             .store(db_size_bytes, Ordering::Relaxed);
@@ -1064,6 +1181,13 @@ impl CacheStore {
             db_size_bytes,
             freelist_bytes,
         })
+    }
+
+    /// Reconciles the exact L2 entry count via `SELECT COUNT(*)` and refreshes page stats.
+    pub async fn reconcile_l2_stats(&self, now: i64) -> Result<L2Stats> {
+        let entries = self.entry_count().await;
+        self.l2_stats.entries.store(entries, Ordering::Relaxed);
+        self.refresh_l2_stats(now).await
     }
 
     async fn live_db_bytes(&self) -> Result<u64> {
@@ -1091,6 +1215,7 @@ impl CacheStore {
     }
 
     pub async fn entry_count(&self) -> u64 {
+        self.flush_pending_writes().await;
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM cache_entries")
             .fetch_one(&self.read_db)
             .await
@@ -1441,5 +1566,81 @@ mod tests {
 
         let hit = store.get("/movie/225", now + 10, true).await.unwrap();
         assert!(hit.is_stale);
+    }
+
+    #[tokio::test]
+    async fn put_background_batches_and_flushes_to_sqlite() {
+        let dir = TempDir::new().unwrap();
+        let store = CacheStore::open(
+            &dir.path().join("cache.db"),
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+
+        let now = unix_now();
+        let mk = |body: &[u8]| {
+            Arc::new(CachedEntry::from_plain_json(200, body, now, 86400, 86400).unwrap())
+        };
+
+        store
+            .put_background("/movie/1".to_string(), mk(br#"{"v":1}"#), true)
+            .await;
+        store
+            .put_background("/movie/2".to_string(), mk(br#"{"v":2}"#), true)
+            .await;
+        // Overwrite /movie/1 before flush; the latest payload should win.
+        store
+            .put_background("/movie/1".to_string(), mk(br#"{"v":99}"#), true)
+            .await;
+        store
+            .put_background("/movie/3".to_string(), mk(br#"{"v":3}"#), true)
+            .await;
+
+        let stats = store.cached_l2_stats().await;
+        assert_eq!(stats.entries, 3);
+
+        store.flush_pending_writes().await;
+        assert_eq!(store.entry_count().await, 3);
+
+        store.l1.invalidate("/movie/1").await;
+        let hit = store.get("/movie/1", now + 1, true).await.unwrap();
+        assert_eq!(hit.tier, CacheTier::L2);
+        assert_eq!(hit.entry.decompress_body().unwrap().as_ref(), br#"{"v":99}"#);
+    }
+
+    #[tokio::test]
+    async fn sqlite_tuning_pragmas_are_applied() {
+        let dir = TempDir::new().unwrap();
+        let store = CacheStore::open(
+            &dir.path().join("tuned.db"),
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+
+        let mmap_size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(&store.read_db)
+            .await
+            .unwrap();
+        let journal_size_limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(&store.write_db)
+            .await
+            .unwrap();
+        let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&store.read_db)
+            .await
+            .unwrap();
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&store.read_db)
+            .await
+            .unwrap();
+
+        assert!(mmap_size > 0, "expected mmap_size > 0, got {mmap_size}");
+        assert_eq!(journal_size_limit, 67_108_864);
+        assert_eq!(auto_vacuum, 2);
+        assert!(page_size == 8192 || page_size == 4096);
     }
 }

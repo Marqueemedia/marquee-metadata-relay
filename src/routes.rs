@@ -1009,7 +1009,7 @@ async fn fetch_and_store(
     let persist_l2 = effective_policy.persist_l2 && upstream_resp.status_code == 200;
     state
         .cache
-        .put(canonical.cache_key.clone(), entry.clone(), persist_l2)
+        .put_background(canonical.cache_key.clone(), entry.clone(), persist_l2)
         .await;
     Ok(entry)
 }
