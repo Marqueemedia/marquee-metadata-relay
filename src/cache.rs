@@ -321,14 +321,20 @@ async fn run_l2_write_worker(
 
                     if failed {
                         let _ = tx.rollback().await;
-                        io_stats.write_errors.fetch_add(batch_len, Ordering::Relaxed);
+                        io_stats
+                            .write_errors
+                            .fetch_add(batch_len, Ordering::Relaxed);
                     } else if let Err(e) = tx.commit().await {
-                        io_stats.write_errors.fetch_add(batch_len, Ordering::Relaxed);
+                        io_stats
+                            .write_errors
+                            .fetch_add(batch_len, Ordering::Relaxed);
                         warn!(error = %e, batch_len, "SQLite L2 batched cache write commit failed");
                     }
                 }
                 Err(e) => {
-                    io_stats.write_errors.fetch_add(batch_len, Ordering::Relaxed);
+                    io_stats
+                        .write_errors
+                        .fetch_add(batch_len, Ordering::Relaxed);
                     warn!(error = %e, batch_len, "Failed to start SQLite transaction for batched L2 writes");
                 }
             }
@@ -1063,9 +1069,7 @@ impl CacheStore {
                 .compare_exchange(last_opt, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            let _ = sqlx::query("PRAGMA optimize")
-                .execute(&self.write_db)
-                .await;
+            let _ = sqlx::query("PRAGMA optimize").execute(&self.write_db).await;
         }
 
         let l2 = self.reconcile_l2_stats(now).await.unwrap_or_default();
@@ -1607,7 +1611,10 @@ mod tests {
         store.l1.invalidate("/movie/1").await;
         let hit = store.get("/movie/1", now + 1, true).await.unwrap();
         assert_eq!(hit.tier, CacheTier::L2);
-        assert_eq!(hit.entry.decompress_body().unwrap().as_ref(), br#"{"v":99}"#);
+        assert_eq!(
+            hit.entry.decompress_body().unwrap().as_ref(),
+            br#"{"v":99}"#
+        );
     }
 
     #[tokio::test]
